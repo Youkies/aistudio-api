@@ -11,9 +11,20 @@ from aistudio_api.config import DEFAULT_BROWSER_PORT, DEFAULT_IMAGE_MODEL, DEFAU
 from aistudio_api.domain.errors import RequestError, classify_error
 from aistudio_api.domain.models import ModelOutput, parse_image_output, parse_text_output
 from aistudio_api.infrastructure.cache.snapshot_cache import SnapshotCache
+from aistudio_api.infrastructure.browser.browser_engine import USE_CONFIGURED_PROXY
 from aistudio_api.infrastructure.gateway.capture import CapturedRequest, RequestCaptureService
+from aistudio_api.infrastructure.gateway.image_capabilities import (
+    get_image_capabilities,
+    resolve_openai_image_size,
+)
 from aistudio_api.infrastructure.gateway.model_defaults import resolve_model_defaults
-from aistudio_api.infrastructure.gateway.request_rewriter import TOOLS_TEMPLATES, build_image_generation_search_tool, modify_body
+from aistudio_api.infrastructure.gateway.model_routing import ModelRoute, resolve_model_route
+from aistudio_api.infrastructure.gateway.request_rewriter import (
+    TOOLS_TEMPLATES,
+    apply_model_route_to_tools,
+    build_tools_from_names,
+    modify_body,
+)
 from aistudio_api.infrastructure.gateway.replay import RequestReplayService
 from aistudio_api.infrastructure.gateway.session import BrowserSession
 from aistudio_api.infrastructure.gateway.streaming import StreamingGateway
@@ -21,35 +32,52 @@ from aistudio_api.infrastructure.gateway.wire_types import AistudioContent, Aist
 
 logger = logging.getLogger("aistudio")
 
-_snapshot_cache = SnapshotCache()
 
+def _apply_route_search_policy(
+    route: ModelRoute,
+    tools: list[list] | None,
+    *,
+    is_image_model: bool,
+) -> list[list] | None:
+    """Enforce the public model's fixed search policy at the replay boundary.
+
+    Protocol handlers may already have appended the route tool.  Matching
+    copies are de-duplicated, non-search tools are retained, and a conflicting
+    search shape fails closed.
+    """
+
+    resolved_route, routed_tools = apply_model_route_to_tools(
+        route.public_id,
+        tools,
+        is_image_model=is_image_model,
+    )
+    if resolved_route.upstream_id != route.upstream_id:
+        raise ValueError("model route changed during wire normalization")
+    return routed_tools
 
 class AIStudioClient:
-    IMAGE_SIZE_TO_OUTPUT_RESOLUTION = {
-        # 1:1
-        "512x512": ["1:1", "512"],
-        "1024x1024": ["1:1", "1K"],
-        "2048x2048": ["1:1", "2K"],
-        "4096x4096": ["1:1", "4K"],
-        # 16:9
-        "1792x1024": ["16:9", "1K"],
-        # 9:16
-        "1024x1792": ["9:16", "1K"],
-        # 4:3
-        "1365x1024": ["4:3", "1K"],
-        # 3:4
-        "1024x1365": ["3:4", "1K"],
-        # 3:2
-        "1536x1024": ["3:2", "1K"],
-        # 2:3
-        "1024x1536": ["2:3", "1K"],
-    }
-
-    def __init__(self, port: int = DEFAULT_BROWSER_PORT):
+    def __init__(
+        self,
+        port: int = DEFAULT_BROWSER_PORT,
+        *,
+        auth_file: str | None = None,
+        stable_fingerprint_key: str | None = None,
+        proxy_url: str | None | object = USE_CONFIGURED_PROXY,
+        snapshot_cache: SnapshotCache | None = None,
+    ):
         self.port = port
+        self._snapshot_cache = snapshot_cache or SnapshotCache()
         self._captured: Optional[CapturedRequest] = None
-        self._session = BrowserSession(port=port)
-        self._capture_service = RequestCaptureService(self._session, _snapshot_cache)
+        self._session = BrowserSession(
+            port=port,
+            auth_file=auth_file,
+            stable_fingerprint_key=stable_fingerprint_key,
+            proxy_url=proxy_url,
+        )
+        self._capture_service = RequestCaptureService(
+            self._session,
+            self._snapshot_cache,
+        )
         self._replay_service = RequestReplayService(session=self._session)
         
         self._streaming_gateway = StreamingGateway(session=self._session)
@@ -60,6 +88,11 @@ class AIStudioClient:
             await self._session.ensure_context()
             logger.info("浏览器预热完成")
 
+    async def close(self) -> None:
+        """Close the account-scoped browser runtime and its worker thread."""
+        if self._session is not None:
+            await self._session.close()
+
     async def switch_auth(self, auth_file: str | None) -> None:
         """切换账号的 auth 文件。"""
         if self._session is not None:
@@ -67,7 +100,7 @@ class AIStudioClient:
 
     def clear_snapshot_cache(self) -> None:
         """清除 snapshot 缓存。"""
-        _snapshot_cache.clear()
+        self._snapshot_cache.clear()
 
     def _dump_raw_exchange(
         self,
@@ -104,9 +137,10 @@ class AIStudioClient:
         contents: Optional[list[AistudioContent]] = None,
         force_refresh: bool = False,
     ) -> Optional[CapturedRequest]:
+        route = resolve_model_route(model)
         return await self._capture_service.capture(
             prompt=prompt,
-            model=model,
+            model=route.upstream_id,
             images=images,
             contents=contents,
             force_refresh=force_refresh,
@@ -139,7 +173,7 @@ class AIStudioClient:
                 if system_instruction
                 else None
             ),
-            tools=merged_tools or None,
+            tools=merged_tools if tools is not None else None,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
@@ -165,20 +199,27 @@ class AIStudioClient:
         sanitize_plain_text: bool = True,
         force_refresh_capture: bool = False,
     ):
+        route = resolve_model_route(model)
+        model_defaults = resolve_model_defaults(route.upstream_id)
+        routed_tools = _apply_route_search_policy(
+            route,
+            tools,
+            is_image_model=model_defaults.is_image_model,
+        )
         captured = await self.capture_request(
             prompt=capture_prompt,
-            model=model,
+            model=route.upstream_id,
             images=capture_images,
             contents=contents,
             force_refresh=force_refresh_capture,
         )
         async for event in self._streaming_gateway.stream_chat(
             captured=captured,
-            model=model,
+            model=route.public_id,
             system_instruction=None,
             contents=contents,
             system_instruction_content=system_instruction_content,
-            tools=tools,
+            tools=routed_tools,
             safety_settings=safety_settings,
             temperature=temperature,
             top_p=top_p,
@@ -195,7 +236,7 @@ class AIStudioClient:
         model: str = DEFAULT_TEXT_MODEL,
         system_instruction: Optional[str] = None,
         code_execution: bool = False,
-        google_search: bool = False,
+        google_search: bool | None = None,
         images: Optional[list[str]] = None,
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
@@ -203,6 +244,12 @@ class AIStudioClient:
         max_tokens: Optional[int] = None,
         tools: list[list] | None = None,
     ) -> ModelOutput:
+        route = resolve_model_route(model)
+        if route.search_enabled and google_search is not None:
+            raise ValueError(
+                f"Search is selected by model '{route.public_id}'; "
+                "do not also pass google_search"
+            )
         merged_tools = list(tools or [])
         if code_execution or google_search:
             if code_execution:
@@ -220,7 +267,11 @@ class AIStudioClient:
                 if system_instruction
                 else None
             ),
-            tools=merged_tools or None,
+            tools=(
+                merged_tools
+                if tools is not None or code_execution or google_search is True
+                else None
+            ),
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
@@ -244,17 +295,29 @@ class AIStudioClient:
         generation_config_overrides: dict | None = None,
         sanitize_plain_text: bool = True,
     ) -> ModelOutput:
+        route = resolve_model_route(model)
+        model_defaults = resolve_model_defaults(route.upstream_id)
+        routed_tools = _apply_route_search_policy(
+            route,
+            tools,
+            is_image_model=model_defaults.is_image_model,
+        )
         logger.info("拦截请求: %r", f"{capture_prompt[:20]}...")
-        captured = await self.capture_request(capture_prompt, model=model, images=capture_images, contents=contents)
+        captured = await self.capture_request(
+            capture_prompt,
+            model=route.upstream_id,
+            images=capture_images,
+            contents=contents,
+        )
         if not captured:
             raise RequestError(0, "无法拦截请求")
 
         modified_body = modify_body(
             captured.body,
-            model=model,
+            model=route.public_id,
             contents=contents,
             system_instruction_content=system_instruction_content,
-            tools=tools,
+            tools=routed_tools,
             safety_settings=safety_settings,
             temperature=temperature,
             top_p=top_p,
@@ -268,7 +331,7 @@ class AIStudioClient:
         raw_text = raw.decode("utf-8", errors="replace")
         self._dump_raw_exchange(
             kind="generate_content",
-            model=model,
+            model=route.public_id,
             capture_prompt=capture_prompt,
             modified_body=modified_body,
             raw_response=raw_text,
@@ -276,13 +339,17 @@ class AIStudioClient:
         if status != 200:
             raise classify_error(status, raw_text)
         output = parse_text_output(raw_text)
-        output.model = model
+        output.model = route.public_id
         return output
 
     @classmethod
-    def resolve_image_size(cls, size: str) -> list[str] | None:
+    def resolve_image_size(
+        cls,
+        size: str,
+        model: str = DEFAULT_IMAGE_MODEL,
+    ) -> list[str] | None:
         """将 OpenAI 风格的 size 映射为 AI Studio 的生图尺寸配置。"""
-        return cls.IMAGE_SIZE_TO_OUTPUT_RESOLUTION.get(size)
+        return resolve_openai_image_size(model, size)
 
     async def generate_image(
         self,
@@ -290,43 +357,58 @@ class AIStudioClient:
         model: str = DEFAULT_IMAGE_MODEL,
         save_path: Optional[str] = None,
         size: str = "1024x1024",
-        google_search: bool = False,
-        image_search: bool = False,
+        google_search: bool | None = None,
+        image_search: bool | None = None,
         use_default_tools: bool = True,
         images: Optional[list[str]] = None,
         contents: Optional[list[AistudioContent]] = None,
     ) -> ModelOutput:
+        route = resolve_model_route(model)
+        if route.search_enabled and use_default_tools is False:
+            raise ValueError(
+                f"use_default_tools=False conflicts with search model '{route.public_id}'"
+            )
+        if route.search_enabled and (google_search is not None or image_search is not None):
+            raise ValueError(
+                f"Search is selected by model '{route.public_id}'; "
+                "do not also pass legacy search flags"
+            )
         logger.info("生图请求: %r, images=%s", f"{prompt[:20]}...", len(images) if images else 0)
         request_contents = contents or [self._build_user_content(prompt=prompt, images=images)]
-        captured = await self.capture_request(prompt, model=model, images=images, contents=request_contents)
+        capabilities = get_image_capabilities(route.upstream_id)
+        if capabilities is None:
+            raise ValueError(f"Unsupported image model '{route.public_id}'")
+        output_resolution = self.resolve_image_size(size, model=route.upstream_id)
+        if output_resolution is None:
+            raise ValueError(f"Unsupported image size '{size}' for model '{route.public_id}'")
+        if google_search and not capabilities.supports_google_search:
+            raise ValueError(f"Google Search is not supported for model '{capabilities.model}'")
+        if image_search and not capabilities.supports_image_search:
+            raise ValueError(f"Image Search is not supported for model '{capabilities.model}'")
+        if not route.search_enabled and (google_search or image_search):
+            raise ValueError(
+                f"Search options are not accepted for base image model '{route.public_id}'; "
+                f"use '{route.public_id}-search'"
+            )
+        captured = await self.capture_request(
+            prompt,
+            model=route.upstream_id,
+            images=images,
+            contents=request_contents,
+        )
         if not captured:
             raise RequestError(0, "无法拦截请求")
 
-        generation_config_overrides = None
-        output_resolution = self.resolve_image_size(size)
-        if output_resolution is not None:
-            generation_config_overrides = {"output_resolution": output_resolution}
-        model_defaults = resolve_model_defaults(model)
-        resolved_tools = None
-        if google_search or image_search:
-            resolved_tools = [
-                build_image_generation_search_tool(
-                    google_search=google_search,
-                    image_search=image_search,
-                )
-            ]
-        elif use_default_tools and model_defaults.default_tools:
-            from aistudio_api.infrastructure.gateway.request_rewriter import build_tools_from_names
-
-            resolved_tools = build_tools_from_names(
-                model_defaults.default_tools,
-                model=model,
-                is_image_model=model_defaults.is_image_model,
-            ) or None
+        generation_config_overrides = {"output_resolution": output_resolution}
+        resolved_tools = _apply_route_search_policy(
+            route,
+            None,
+            is_image_model=True,
+        )
 
         modified_body = modify_body(
             captured.body,
-            model=model,
+            model=route.public_id,
             contents=request_contents,
             tools=resolved_tools,
             generation_config_overrides=generation_config_overrides,
@@ -335,7 +417,7 @@ class AIStudioClient:
         raw_text = raw.decode("utf-8", errors="replace")
         self._dump_raw_exchange(
             kind="generate_image",
-            model=model,
+            model=route.public_id,
             capture_prompt=prompt,
             modified_body=modified_body,
             raw_response=raw_text,
@@ -343,7 +425,7 @@ class AIStudioClient:
         if status != 200:
             raise classify_error(status, raw_text)
         output = parse_image_output(raw_text)
-        output.model = model
+        output.model = route.public_id
 
         if output.images:
             img = output.images[0]

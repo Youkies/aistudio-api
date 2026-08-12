@@ -7,17 +7,35 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from aistudio_api.infrastructure.gateway.client import AIStudioClient
-
 
 @dataclass
 class RuntimeState:
-    client: AIStudioClient | None = None
+    """Process-local control state.
+
+    ``runtime_manager.pool`` is the only authoritative inference data plane.
+    The legacy fields remain as permanently-empty compatibility tombstones until
+    the old management routes are removed; no request may fall back to them.
+    """
+
+    runtime_manager: object | None = None
+    proxy_vault: object | None = None
+    account_store: object | None = None
+    enrollment_service: object | None = None
+    profile_import_service: object | None = None
+    bootstrap_task: asyncio.Task[None] | None = None
+    bootstrap_phase: str = "stopped"
+    runtime_target: int = 1
+    runtime_min_ready: int = 1
+
+    # Deprecated singleton data-plane fields. They are never initialized by the
+    # new lifespan and exist only so legacy routes fail closed with 503 instead
+    # of raising AttributeError while their migration is pending.
+    client: None = None
     busy_lock: asyncio.Semaphore | None = None
     browser_port: int = 9222
-    snapshot_cache: object | None = None  # SnapshotCache 实例
-    account_service: object | None = None  # AccountService 实例
-    rotator: object | None = None  # AccountRotator 实例
+    snapshot_cache: None = None
+    account_service: None = None
+    rotator: None = None
     anthropic_tool_context: dict[str, dict] = field(default_factory=dict)
     model_stats: dict[str, dict] = field(
         default_factory=lambda: defaultdict(

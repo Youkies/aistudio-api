@@ -172,8 +172,17 @@ class GeminiGenerateContentResponse(BaseModel):
 
 
 class HealthResponse(BaseModel):
-    status: str
-    busy: bool
+    status: Literal["ok"] = "ok"
+    busy: bool = False
+
+
+class ReadinessResponse(BaseModel):
+    status: Literal["ready", "not_ready"]
+    phase: str
+    ready_runtimes: int
+    managed_runtimes: int
+    target_runtimes: int
+    in_flight: int
 
 
 class ModelStatsResponse(BaseModel):
@@ -212,3 +221,24 @@ class ModelCardResponse(BaseModel):
 class ModelListResponse(BaseModel):
     object: Literal["list"] = "list"
     data: list[ModelCardResponse]
+
+
+class GeminiModelCardResponse(BaseModel):
+    """One entry of the native ``GET /v1beta/models`` listing.
+
+    Only the generation methods this proxy actually serves are advertised, so a
+    client never routes ``countTokens`` or embedding calls here.
+    """
+
+    name: str
+    baseModelId: str
+    version: str = "001"
+    displayName: str
+    description: str = ""
+    inputTokenLimit: int
+    outputTokenLimit: int
+    supportedGenerationMethods: list[str]
+
+
+class GeminiModelListResponse(BaseModel):
+    models: list[GeminiModelCardResponse]

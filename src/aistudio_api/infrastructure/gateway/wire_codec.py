@@ -7,9 +7,10 @@ import json
 import mimetypes
 from dataclasses import replace
 
-from aistudio_api.config import DEFAULT_TEXT_MODEL
+from aistudio_api.config import DEFAULT_TEXT_MODEL, settings
 
 from .model_defaults import resolve_model_defaults
+from .model_routing import ModelRoute, resolve_model_route
 from .wire_types import AistudioContent, AistudioGenerationConfig, AistudioPart, AistudioRequest
 
 TOOLS_TEMPLATES = {
@@ -43,9 +44,11 @@ def _normalize_tool_name(raw_name: str, *, is_image_model: bool = False) -> str:
 
 
 def _allowed_builtin_tools_for_model(model: str | None, *, is_image_model: bool = False) -> set[str]:
-    if is_image_model:
-        return {"google_search", "image_search", "google_search_and_image_search"}
     normalized_model = str(model or "").removeprefix("models/").lower()
+    if is_image_model:
+        if normalized_model == "gemini-3-pro-image":
+            return {"google_search"}
+        return {"google_search", "image_search", "google_search_and_image_search"}
     if normalized_model.startswith("gemma-"):
         return {"google_search", "code_execution"}
     if normalized_model.startswith("gemini-"):
@@ -95,6 +98,71 @@ def build_tools_from_names(
     return tools
 
 
+def _is_network_wire_tool(tool: list) -> bool:
+    return tool in (
+        TOOLS_TEMPLATES["google_search"],
+        TOOLS_TEMPLATES["google_maps"],
+        TOOLS_TEMPLATES["url_context"],
+        build_image_generation_search_tool(image_search=True),
+        build_image_generation_search_tool(
+            google_search=True,
+            image_search=True,
+        ),
+    )
+
+
+def apply_model_route_to_tools(
+    model: str,
+    tools: list[list] | None,
+    *,
+    is_image_model: bool | None = None,
+) -> tuple[ModelRoute, list[list] | None]:
+    """Resolve one public model and enforce its final network-tool policy.
+
+    This is the last shared guard before encoding. It deliberately repeats no
+    protocol assumptions: callers may pre-inject the exact routed Web Search
+    tool, while direct callers may pass only the public model alias.
+    """
+
+    route = resolve_model_route(model)
+    model_defaults = resolve_model_defaults(route.upstream_id)
+    image_model = (
+        model_defaults.is_image_model
+        if is_image_model is None
+        else bool(is_image_model or model_defaults.is_image_model)
+    )
+    supplied_tools = list(tools or [])
+    supplied_network = [tool for tool in supplied_tools if _is_network_wire_tool(tool)]
+    non_network_tools = [tool for tool in supplied_tools if not _is_network_wire_tool(tool)]
+
+    if image_model and non_network_tools:
+        raise ValueError(
+            f"Function and code tools are not supported for image model '{route.public_id}'"
+        )
+    if not route.search_enabled:
+        if supplied_network:
+            raise ValueError(
+                f"Network tools are not accepted for base model '{route.public_id}'; "
+                f"use '{route.public_id}-search'"
+            )
+        return route, (supplied_tools or None)
+    if tools == []:
+        raise ValueError(
+            f"Explicit empty tools conflict with search model '{route.public_id}'"
+        )
+
+    routed_search = build_tools_from_names(
+        route.search_tools,
+        model=route.upstream_id,
+        is_image_model=image_model,
+    )
+    if not routed_search:
+        raise ValueError(f"Search model '{route.public_id}' has no routed search tool")
+    if any(tool not in routed_search for tool in supplied_network):
+        raise ValueError(f"Conflicting network tools for model '{route.public_id}'")
+    return route, [*non_network_tools, *routed_search]
+
+
 def _encode_image(path: str) -> tuple[str, str]:
     mime = mimetypes.guess_type(path)[0] or "image/jpeg"
     with open(path, "rb") as file:
@@ -134,7 +202,11 @@ class AistudioWireCodec:
         body = list(request.raw_body)
         self._ensure_len(body, self.TIMEZONE_INDEX + 1)
 
-        model = request.model
+        route, routed_tools = apply_model_route_to_tools(
+            request.model,
+            request.tools,
+        )
+        model = route.upstream_id
         if not model.startswith("models/"):
             model = f"models/{model}"
         body[self.MODEL_INDEX] = model
@@ -143,12 +215,12 @@ class AistudioWireCodec:
         body[self.GENERATION_CONFIG_INDEX] = request.generation_config.values
         body[self.SNAPSHOT_INDEX] = request.snapshot
         body[self.SYSTEM_INSTRUCTION_INDEX] = request.system_instruction.to_wire() if request.system_instruction else None
-        body[self.TOOLS_INDEX] = request.tools
+        body[self.TOOLS_INDEX] = routed_tools
         body[self.REQUEST_FLAG_INDEX] = request.request_flag
         body[self.CACHED_CONTENT_INDEX] = request.cached_content
         body[self.TIMEZONE_INDEX] = request.location
 
-        model_defaults = resolve_model_defaults(request.model)
+        model_defaults = resolve_model_defaults(route.upstream_id)
         if model_defaults.is_image_model:
             gc = body[self.GENERATION_CONFIG_INDEX]
             if isinstance(gc, list):
@@ -159,7 +231,7 @@ class AistudioWireCodec:
             if model_defaults.disable_safety_settings:
                 body[self.SAFETY_INDEX] = None
         else:
-            if request.tools:
+            if routed_tools:
                 self._ensure_len(body, self.TIMEZONE_INDEX + 1)
                 body[self.TIMEZONE_INDEX] = request.location or [[None, None, "Asia/Shanghai"]]
             else:
@@ -188,8 +260,9 @@ class AistudioWireCodec:
         safety_off: bool = False,
     ) -> str:
         request = self.decode(original_body)
-        request.model = model
-        model_defaults = resolve_model_defaults(model)
+        route, routed_tools = apply_model_route_to_tools(model, tools)
+        request.model = route.public_id
+        model_defaults = resolve_model_defaults(route.upstream_id)
         if snapshot is not None:
             request.snapshot = snapshot
 
@@ -227,23 +300,36 @@ class AistudioWireCodec:
             if value is None or not hasattr(request.generation_config, attr):
                 continue
             setattr(request.generation_config, attr, value)
-        request.generation_config.enable_default_thinking()
+        if model_defaults.use_upstream_default_thinking:
+            request.generation_config.thinking_config = None
+        else:
+            request.generation_config.enable_default_thinking()
 
         # OpenAI chat compatibility should not inherit browser-side structured output
         # or explicit reasoning settings from a previously captured AI Studio request.
         if sanitize_plain_text and not model_defaults.is_image_model:
             request.generation_config.sanitize_for_plain_text()
-            request.generation_config.enable_default_thinking()
+            if not model_defaults.use_upstream_default_thinking:
+                request.generation_config.enable_default_thinking()
 
-        if safety_off:
+        # A client's own safetySettings are applied above, so the forced switch
+        # has to run last to stay authoritative over a stricter client value.
+        if safety_off or settings.force_safety_off:
             request.safety_settings = [[None, None, cat, 5] for cat in [7, 8, 9, 10]]
 
-        request.tools = tools if tools else None
+        request.tools = routed_tools
 
         if not model_defaults.is_image_model:
             if request.tools:
                 request.generation_config.response_mime_type = None
                 request.generation_config.response_schema = None
+
+        # Some models keep thinking enabled through their upstream dynamic or
+        # fixed default, but reject the configurable AI Studio thinking-level
+        # wire. Keep omission as a final invariant so neither a captured
+        # template nor an explicit override can reintroduce slot 16.
+        if model_defaults.use_upstream_default_thinking:
+            request.generation_config.thinking_config = None
 
         return self.encode(request)
 

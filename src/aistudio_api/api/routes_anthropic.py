@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from aistudio_api.application.api_service import handle_anthropic_messages
 from aistudio_api.api.response_models import AnthropicCountTokensResponse, AnthropicMessageResponse
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
+from aistudio_api.infrastructure.gateway.model_routing import resolve_model_route
 
 from .dependencies import get_client
 from .schemas import AnthropicCountTokensRequest, AnthropicMessageRequest
@@ -24,6 +25,13 @@ async def count_tokens(req: AnthropicCountTokensRequest):
     # Claude Desktop calls this as an auxiliary endpoint. AI Studio's browser
     # backend does not expose a cheap compatible counter here, so return a
     # conservative local estimate rather than triggering a model request.
+    try:
+        resolve_model_route(req.model)
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            detail={"message": str(exc), "type": "invalid_request_error"},
+        ) from exc
     text = _countable_text(req)
     return AnthropicCountTokensResponse(input_tokens=max(1, len(text) // 4))
 

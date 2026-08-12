@@ -45,6 +45,47 @@ def test_x_api_key_is_accepted(monkeypatch):
     assert response.json() == {"ok": True}
 
 
+def test_gemini_goog_api_key_header_is_accepted(monkeypatch):
+    monkeypatch.setattr(settings, "api_keys", frozenset({"secret-token"}))
+    client = _build_client()
+
+    response = client.get("/protected", headers={"x-goog-api-key": "secret-token"})
+
+    assert response.status_code == 200
+
+
+def test_gemini_key_query_parameter_is_accepted(monkeypatch):
+    monkeypatch.setattr(settings, "api_keys", frozenset({"secret-token"}))
+    client = _build_client()
+
+    response = client.get("/protected?key=secret-token")
+
+    assert response.status_code == 200
+
+
+def test_a_wrong_key_query_parameter_still_fails(monkeypatch):
+    monkeypatch.setattr(settings, "api_keys", frozenset({"secret-token"}))
+    client = _build_client()
+
+    response = client.get("/protected?key=nope")
+
+    assert response.status_code == 401
+
+
+def test_a_bearer_header_is_not_rescued_by_the_query_parameter(monkeypatch):
+    """An explicit wrong Authorization header must not silently fall back."""
+
+    monkeypatch.setattr(settings, "api_keys", frozenset({"secret-token"}))
+    client = _build_client()
+
+    response = client.get(
+        "/protected?key=secret-token",
+        headers={"Authorization": "Bearer wrong"},
+    )
+
+    assert response.status_code == 401
+
+
 def test_missing_or_invalid_api_key_returns_401(monkeypatch):
     monkeypatch.setattr(settings, "api_keys", frozenset({"secret-token"}))
     client = _build_client()

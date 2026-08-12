@@ -165,10 +165,13 @@ def _prepare_anthropic_function_calls(function_calls: list[dict] | None) -> list
 
 
 async def handle_anthropic_messages(req: AnthropicMessageRequest, client: AIStudioClient):
+    try:
+        normalized = normalize_anthropic_request(req, tool_context=runtime_state.anthropic_tool_context)
+    except ValueError as exc:
+        raise HTTPException(400, detail={"message": str(exc), "type": "invalid_request_error"}) from exc
     busy_lock = require_busy_lock()
-
-    normalized = normalize_anthropic_request(req, tool_context=runtime_state.anthropic_tool_context)
     model = normalized["model"]
+    public_model = normalized["public_model"]
     cleanup_paths = list(normalized["cleanup_paths"])
     tool_names = _anthropic_tool_names(req)
 
@@ -195,7 +198,7 @@ async def handle_anthropic_messages(req: AnthropicMessageRequest, client: AIStud
                         attempt + 1,
                     )
                     output = await client.generate_content(
-                        model=model,
+                        model=normalized["client_model"],
                         capture_prompt=normalized["capture_prompt"],
                         capture_images=normalized["capture_images"],
                         contents=normalized["contents"],
@@ -209,7 +212,7 @@ async def handle_anthropic_messages(req: AnthropicMessageRequest, client: AIStud
                     )
 
                     record_rotator_event("success")
-                    runtime_state.record(model, "success", output.usage)
+                    runtime_state.record(public_model, "success", output.usage)
                     raw_function_calls = output.function_calls
                     if not raw_function_calls and not output.text and output.candidates:
                         candidate = output.candidates[0]
@@ -220,13 +223,13 @@ async def handle_anthropic_messages(req: AnthropicMessageRequest, client: AIStud
                         )
                     function_calls = _prepare_anthropic_function_calls(raw_function_calls)
                     return anthropic_message_response(
-                        model=model,
+                        model=public_model,
                         content=output.text,
                         usage=output.usage,
                         function_calls=function_calls,
                     )
                 except UsageLimitExceeded as exc:
-                    runtime_state.record(model, "rate_limited")
+                    runtime_state.record(public_model, "rate_limited")
                     last_error = exc
                     record_rotator_event("rate_limited")
                     if await try_switch_account():
@@ -234,11 +237,11 @@ async def handle_anthropic_messages(req: AnthropicMessageRequest, client: AIStud
                         continue
                     raise HTTPException(429, detail={"message": str(exc), "type": "rate_limit_error"}) from exc
                 except AistudioError as exc:
-                    runtime_state.record(model, "errors")
+                    runtime_state.record(public_model, "errors")
                     record_rotator_event("error")
                     raise HTTPException(500, detail={"message": str(exc), "type": "api_error"}) from exc
                 except Exception as exc:
-                    runtime_state.record(model, "errors")
+                    runtime_state.record(public_model, "errors")
                     record_rotator_event("error")
                     logger.error("Anthropic messages error: %s", exc, exc_info=True)
                     raise HTTPException(500, detail={"message": str(exc), "type": "api_error"}) from exc
@@ -258,6 +261,7 @@ def _build_anthropic_streaming_response(
     async def stream_response():
         busy_lock = runtime_state.busy_lock
         model = normalized["model"]
+        public_model = normalized["public_model"]
         if busy_lock is None:
             yield anthropic_error_sse("Server not ready")
             cleanup_files(cleanup_paths)
@@ -282,7 +286,7 @@ def _build_anthropic_streaming_response(
                             "id": message_id,
                             "type": "message",
                             "role": "assistant",
-                            "model": model,
+                            "model": public_model,
                             "content": [],
                             "stop_reason": None,
                             "stop_sequence": None,
@@ -295,7 +299,7 @@ def _build_anthropic_streaming_response(
                     try:
                         has_yielded_model_data = False
                         async for event_type, text in client.stream_generate_content(
-                            model=model,
+                            model=normalized["client_model"],
                             capture_prompt=normalized["capture_prompt"],
                             capture_images=normalized["capture_images"],
                             contents=normalized["contents"],
@@ -377,7 +381,7 @@ def _build_anthropic_streaming_response(
                                 final_usage = text if isinstance(text, dict) else None
                         break
                     except UsageLimitExceeded as exc:
-                        runtime_state.record(model, "rate_limited")
+                        runtime_state.record(public_model, "rate_limited")
                         record_rotator_event("rate_limited")
                         if not has_yielded_model_data and stream_attempt < MAX_RETRIES - 1 and await try_switch_account():
                             logger.warning("Anthropic stream 429 限流，已切换账号，重试 %d/%d", stream_attempt + 1, MAX_RETRIES)
@@ -445,7 +449,7 @@ def _build_anthropic_streaming_response(
                     )
 
                 record_rotator_event("success")
-                runtime_state.record(model, "success", final_usage)
+                runtime_state.record(public_model, "success", final_usage)
                 yield anthropic_sse(
                     "message_delta",
                     {
@@ -462,7 +466,7 @@ def _build_anthropic_streaming_response(
                 logger.error("Anthropic stream error: %s", exc, exc_info=True)
                 if not isinstance(exc, UsageLimitExceeded):
                     record_rotator_event("error")
-                runtime_state.record(model, "errors")
+                runtime_state.record(public_model, "errors")
                 yield anthropic_error_sse(str(exc))
             finally:
                 cleanup_files(cleanup_paths)

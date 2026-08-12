@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from dotenv import load_dotenv
 
@@ -13,8 +16,22 @@ from dotenv import load_dotenv
 load_dotenv()
 
 DEFAULT_TEXT_MODEL = os.getenv("AISTUDIO_DEFAULT_TEXT_MODEL", "gemma-4-31b-it")
-DEFAULT_IMAGE_MODEL = os.getenv("AISTUDIO_DEFAULT_IMAGE_MODEL", "gemini-3.1-flash-image-preview")
+DEFAULT_IMAGE_MODEL = os.getenv("AISTUDIO_DEFAULT_IMAGE_MODEL", "gemini-3.1-flash-image")
+DEFAULT_PLAYGROUND_BOOTSTRAP_MODEL = DEFAULT_TEXT_MODEL
+PLAYGROUND_BOOTSTRAP_MODEL = (
+    os.getenv(
+        "AISTUDIO_PLAYGROUND_BOOTSTRAP_MODEL",
+        DEFAULT_PLAYGROUND_BOOTSTRAP_MODEL,
+    ).strip()
+    or DEFAULT_PLAYGROUND_BOOTSTRAP_MODEL
+)
 DEFAULT_BROWSER_PORT = 9222
+DEFAULT_PROXY_VAULT_PATH = str(
+    Path(__file__).resolve().parents[2] / "data" / "proxy-vault.json"
+)
+DEFAULT_IDENTITY_KEY_MARKER_PATH = str(
+    Path(__file__).resolve().parents[2] / "data" / "identity-key.marker"
+)
 
 
 def _load_browser_engine() -> str:
@@ -27,6 +44,24 @@ def _load_browser_engine() -> str:
     value = (os.getenv("AISTUDIO_BROWSER", "chromium") or "chromium").strip().lower()
     if value not in {"camoufox", "chromium"}:
         return "chromium"
+    return value
+
+
+def _load_camoufox_launch_mode() -> str:
+    """Select the persistent Camoufox launch contract.
+
+    ``wrapper`` keeps the BrowserForge-backed Camoufox Python integration.
+    ``plain`` is an explicit A/B mode that launches the pinned Camoufox Firefox
+    binary through Playwright with only the minimum main-world compatibility
+    config.  Unknown values fail back to the established wrapper contract.
+    """
+
+    raw = os.getenv("AISTUDIO_CAMOUFOX_LAUNCH_MODE")
+    value = "wrapper" if raw is None or not raw.strip() else raw.strip().lower()
+    if value not in {"plain", "wrapper"}:
+        raise ValueError(
+            "AISTUDIO_CAMOUFOX_LAUNCH_MODE must be plain or wrapper"
+        )
     return value
 
 
@@ -50,6 +85,113 @@ def _load_int_env(*names: str, default: int) -> int:
     if value is None:
         return default
     return int(value)
+
+
+def _load_bounded_int_env(
+    *names: str,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    value = _load_env(*names)
+    try:
+        result = default if value is None else int(value)
+    except ValueError:
+        raise ValueError(f"{names[0]} must be an integer") from None
+    if not minimum <= result <= maximum:
+        raise ValueError(
+            f"{names[0]} must be between {minimum} and {maximum}"
+        )
+    return result
+
+
+def _load_non_negative_float_env(*names: str, default: float) -> float:
+    value = _load_env(*names)
+    try:
+        result = default if value is None else float(value)
+    except ValueError:
+        raise ValueError(f"{names[0]} must be a number") from None
+    if not math.isfinite(result) or result < 0:
+        raise ValueError(f"{names[0]} must be a finite non-negative number")
+    return result
+
+
+def _load_proxy_vault_key() -> bytes | None:
+    """Load a base64-encoded AES-256 key without exposing its value.
+
+    A missing key is a supported degraded configuration: the process can expose
+    liveness while managed generations that reference proxies remain unavailable.
+    A present but malformed key is a configuration error and fails at import.
+    """
+
+    raw = os.getenv("AISTUDIO_PROXY_VAULT_KEY")
+    if raw in (None, ""):
+        return None
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError(
+            "AISTUDIO_PROXY_VAULT_KEY must be valid base64 for exactly 32 bytes"
+        ) from None
+    if len(decoded) != 32:
+        raise ValueError(
+            "AISTUDIO_PROXY_VAULT_KEY must be valid base64 for exactly 32 bytes"
+        )
+    return decoded
+
+
+def _load_identity_key() -> bytes | None:
+    """Load the HMAC key used to verify anonymous managed accounts."""
+
+    raw = os.getenv("AISTUDIO_IDENTITY_KEY")
+    if raw in (None, ""):
+        return None
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError(
+            "AISTUDIO_IDENTITY_KEY must be valid base64 for exactly 32 bytes"
+        ) from None
+    if len(decoded) != 32:
+        raise ValueError(
+            "AISTUDIO_IDENTITY_KEY must be valid base64 for exactly 32 bytes"
+        )
+    return decoded
+
+
+def _load_profile_bundle_key() -> bytes | None:
+    """Load the separate AES-256 key used for encrypted Profile transfer."""
+
+    raw = os.getenv("AISTUDIO_PROFILE_BUNDLE_KEY")
+    if raw in (None, ""):
+        return None
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError(
+            "AISTUDIO_PROFILE_BUNDLE_KEY must be valid base64 for exactly 32 bytes"
+        ) from None
+    if len(decoded) != 32:
+        raise ValueError(
+            "AISTUDIO_PROFILE_BUNDLE_KEY must be valid base64 for exactly 32 bytes"
+        )
+    return decoded
+
+
+def _load_management_key() -> str | None:
+    """Load a dedicated management-plane secret without normalizing it."""
+
+    raw = os.getenv("AISTUDIO_MANAGEMENT_KEY")
+    if raw in (None, ""):
+        return None
+    if (
+        not 32 <= len(raw) <= 256
+        or any(ord(character) < 0x21 or ord(character) > 0x7E for character in raw)
+    ):
+        raise ValueError(
+            "AISTUDIO_MANAGEMENT_KEY must be 32-256 visible ASCII characters"
+        )
+    return raw
 
 
 def _parse_api_keys(raw: str | None) -> tuple[str, ...]:
@@ -138,9 +280,9 @@ def build_browser_proxy(proxy_url: str | None) -> dict[str, str] | None:
     if parsed.port:
         proxy["server"] += f":{parsed.port}"
     if parsed.username:
-        proxy["username"] = parsed.username
+        proxy["username"] = unquote(parsed.username)
     if parsed.password:
-        proxy["password"] = parsed.password
+        proxy["password"] = unquote(parsed.password)
     return proxy
 
 
@@ -153,6 +295,7 @@ def build_camoufox_proxy(proxy_url: str | None) -> dict[str, str] | None:
 class Settings:
     port: int = int(os.getenv("AISTUDIO_PORT", "8080"))
     browser_engine: str = _load_browser_engine()
+    camoufox_launch_mode: str = _load_camoufox_launch_mode()
     browser_port: int = _load_int_env("AISTUDIO_BROWSER_PORT", "AISTUDIO_CAMOUFOX_PORT", default=DEFAULT_BROWSER_PORT)
     browser_headless: bool = _load_bool_env("AISTUDIO_BROWSER_HEADLESS", "AISTUDIO_CAMOUFOX_HEADLESS", default=True)
     browser_channel: str | None = os.getenv("AISTUDIO_BROWSER_CHANNEL")
@@ -179,7 +322,93 @@ class Settings:
     account_rotation_mode: str = os.getenv("AISTUDIO_ACCOUNT_ROTATION_MODE", "round_robin")  # round_robin, lru, least_rl
     account_cooldown_seconds: int = int(os.getenv("AISTUDIO_ACCOUNT_COOLDOWN_SECONDS", "60"))
     account_max_retries: int = int(os.getenv("AISTUDIO_ACCOUNT_MAX_RETRIES", "3"))
-    max_concurrency: int = int(os.getenv("AISTUDIO_MAX_CONCURRENCY", "3"))
+    runtime_target: int = field(
+        default_factory=lambda: _load_bounded_int_env(
+            "AISTUDIO_RUNTIME_TARGET",
+            default=1,
+            minimum=1,
+            maximum=10,
+        )
+    )
+    runtime_acquire_timeout: float = field(
+        default_factory=lambda: _load_non_negative_float_env(
+            "AISTUDIO_RUNTIME_ACQUIRE_TIMEOUT",
+            default=0.0,
+        )
+    )
+    runtime_min_ready: int = field(
+        default_factory=lambda: _load_bounded_int_env(
+            "AISTUDIO_RUNTIME_MIN_READY",
+            default=1,
+            minimum=1,
+            maximum=10,
+        )
+    )
+    runtime_shutdown_timeout: float = field(
+        default_factory=lambda: _load_non_negative_float_env(
+            "AISTUDIO_RUNTIME_SHUTDOWN_TIMEOUT",
+            default=30.0,
+        )
+    )
+    proxy_vault_path: str = field(
+        default_factory=lambda: os.getenv(
+            "AISTUDIO_PROXY_VAULT_PATH",
+            DEFAULT_PROXY_VAULT_PATH,
+        )
+    )
+    proxy_vault_key: bytes | None = field(
+        default_factory=_load_proxy_vault_key,
+        repr=False,
+    )
+    profile_bundle_key: bytes | None = field(
+        default_factory=_load_profile_bundle_key,
+        repr=False,
+    )
+    profile_bundle_max_bytes: int = field(
+        default_factory=lambda: _load_bounded_int_env(
+            "AISTUDIO_PROFILE_BUNDLE_MAX_BYTES",
+            default=512 * 1024 * 1024,
+            minimum=1024 * 1024,
+            maximum=2 * 1024 * 1024 * 1024,
+        )
+    )
+    identity_key: bytes | None = field(
+        default_factory=_load_identity_key,
+        repr=False,
+    )
+    identity_key_marker_path: str = field(
+        default_factory=lambda: os.getenv(
+            "AISTUDIO_IDENTITY_KEY_MARKER_PATH",
+            DEFAULT_IDENTITY_KEY_MARKER_PATH,
+        )
+    )
+    management_key: str | None = field(
+        default_factory=_load_management_key,
+        repr=False,
+    )
+    enrollment_concurrency: int = field(
+        default_factory=lambda: _load_bounded_int_env(
+            "AISTUDIO_ENROLLMENT_CONCURRENCY",
+            default=1,
+            minimum=1,
+            maximum=5,
+        )
+    )
+    # Pin every category to OFF even when a client sends its own stricter
+    # safetySettings. Set AISTUDIO_FORCE_SAFETY_OFF=0 to honour client input.
+    force_safety_off: bool = field(
+        default_factory=lambda: _load_bool_env(
+            "AISTUDIO_FORCE_SAFETY_OFF",
+            default=True,
+        )
+    )
+
+    def __post_init__(self) -> None:
+        if self.runtime_min_ready > self.runtime_target:
+            raise ValueError(
+                "AISTUDIO_RUNTIME_MIN_READY must not exceed "
+                "AISTUDIO_RUNTIME_TARGET"
+            )
 
     @property
     def camoufox_port(self) -> int:

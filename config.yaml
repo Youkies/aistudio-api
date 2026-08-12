@@ -8,23 +8,6 @@ model_defaults:
           - image
       # 命中后视为生图模型
       is_image_model: true
-      # 生图模型可选内置工具名：
-      # - google_search                    仅网页搜索
-      # - image_search                     仅图片搜索
-      # - google_search_and_image_search   网页搜索 + 图片搜索
-      default_tools:
-        - google_search_and_image_search
-      # generation_config_defaults 会映射到内部 wire generation_config
-      generation_config_defaults:
-        # 生图通常不需要显式 response mime type
-        response_mime_type: null
-        # image_only 或 text_and_image
-        image_output_mode: image_only
-        # thinking_config 最终会编码成 wire 数组
-        thinking_config:
-          # LOW / MEDIUM / HIGH / MINIMAL
-          level: MINIMAL
-          mode: 1
       # 某些生图模型不接受这些 generation_config 下标，发请求前会清空
       clear_generation_config_indexes:
         - 7
@@ -33,16 +16,21 @@ model_defaults:
       # 当前生图模型默认不下发 safety_settings
       disable_safety_settings: true
 
+    # Gemini 2.5 不接受 Gemini 3 的 thinking level wire。省略该字段会使用
+    # 模型自身默认的动态 thinking，因此思考仍保持开启。
+    - name: gemini_2_5_models
+      match:
+        prefixes:
+          - gemini-2.5-
+      use_upstream_default_thinking: true
+
     # Gemma 文本模型默认配置
     - name: gemma_models
       match:
         prefixes:
           - gemma-
-      # Gemma 系列只能选这两个内置工具：
-      # - google_search
-      # - code_execution
-      default_tools:
-        - google_search
+      # 基础模型不联网；`-search` 别名启用网页搜索。这里仍可配置
+      # code_execution 等非联网默认工具。
       # safety_settings 取值范围 1..5
       # 1 = 最严格拦截
       # 5 = 关闭
@@ -57,24 +45,32 @@ model_defaults:
       match:
         prefixes:
           - gemini-
-      # Gemini 系列可选 4 个内置工具：
-      # - google_search
-      # - code_execution
-      # - google_maps
-      # - url_context
-      default_tools:
-        - google_search
+      # 基础模型不联网；`-search` 别名启用网页搜索。Maps 与 URL
+      # Context 也属于联网能力，不允许从这里给基础模型重新打开。
       safety_settings:
         Harassment: 5
         Hate: 5
         Sexually Explicit: 5
         Dangerous Content: 5
 
-  # models: 对单个模型做精确覆盖，优先级高于上面的 profiles
-  # 例如：
-  # models:
-  #   gemini-3.1-flash-image-preview:
-  #     generation_config_defaults:
-  #       image_output_mode: text_and_image
-  #       media_resolution: HIGH
-  models: {}
+  # models: 对单个模型做精确覆盖，优先级高于上面的 profiles。
+  # 图片模型的工具、输出模式和 thinking 能力不能按名称 contains 统一推断。
+  models:
+    gemini-3.1-flash-image:
+      # 联网能力只由公开的 `-search` 模型别名启用；基础模型不带工具。
+      default_tools: []
+      generation_config_defaults:
+        response_mime_type: null
+        image_output_mode: image_only
+        thinking_config:
+          level: MINIMAL
+          mode: 1
+
+    gemini-3-pro-image:
+      # Pro Image 默认不带工具；显式请求时仅允许该模型支持的工具。
+      default_tools: []
+      generation_config_defaults:
+        response_mime_type: null
+        image_output_mode: text_and_image
+      # Pro 的 thinking 默认开启且不可关闭；省略可配置 level，使用上游默认。
+      use_upstream_default_thinking: true

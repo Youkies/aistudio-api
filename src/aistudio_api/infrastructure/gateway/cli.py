@@ -7,6 +7,16 @@ import asyncio
 
 from aistudio_api.config import DEFAULT_IMAGE_MODEL, DEFAULT_TEXT_MODEL, settings
 from aistudio_api.domain.errors import AistudioError, UsageLimitExceeded
+from aistudio_api.infrastructure.gateway.model_routing import resolve_model_route, search_model_id
+
+
+def _resolve_cli_model(model: str, *, search: bool) -> str:
+    if not search:
+        return model
+    route = resolve_model_route(model)
+    if route.search_enabled:
+        raise ValueError("--search cannot be combined with a model that already ends in -search")
+    return search_model_id(route.public_id)
 
 
 async def _run_cli(args):
@@ -17,16 +27,17 @@ async def _run_cli(args):
     try:
         if args.image:
             model = args.model if args.model != DEFAULT_TEXT_MODEL else DEFAULT_IMAGE_MODEL
+            model = _resolve_cli_model(model, search=args.search)
             output = await client.generate_image(args.prompt, model=model, save_path=args.save)
             print(f"生成成功: {len(output.images)} 张图片")
             if output.text:
                 print(f"描述: {output.text[:200]}")
         else:
+            model = _resolve_cli_model(args.model, search=args.search)
             output = await client.chat(
                 args.prompt,
-                model=args.model,
+                model=model,
                 system_instruction=args.system,
-                google_search=args.search,
                 code_execution=args.code,
                 images=args.attach,
             )
@@ -35,6 +46,8 @@ async def _run_cli(args):
         print(f"错误: {exc}")
     except AistudioError as exc:
         print(f"错误: {exc}")
+    except ValueError as exc:
+        print(f"错误: {exc}")
 
 
 def cli_main():
@@ -42,7 +55,7 @@ def cli_main():
     parser.add_argument("prompt", nargs="?", default="你好", help="用户消息")
     parser.add_argument("--model", "-m", default=DEFAULT_TEXT_MODEL, help="模型名称")
     parser.add_argument("--system", "-s", help="系统指令")
-    parser.add_argument("--search", action="store_true", help="启用 Google Search")
+    parser.add_argument("--search", action="store_true", help="兼容选项：将模型映射到同名 -search 变体")
     parser.add_argument("--code", action="store_true", help="启用 Code Execution")
     parser.add_argument("--image", action="store_true", help="生图模式")
     parser.add_argument("--save", help="图片保存路径")

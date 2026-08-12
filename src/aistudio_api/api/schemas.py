@@ -51,6 +51,11 @@ class ChatRequest(BaseModel):
     top_k: Optional[int] = None
     max_tokens: Optional[int] = None
     tools: Optional[list[OpenAITool]] = None
+    tool_choice: Optional[Any] = None
+    # Legacy search switches are modeled only so the application can reject
+    # them deterministically. Search is selected exclusively by ``-search``.
+    google_search: Optional[bool] = None
+    image_search: Optional[bool] = None
     stream_options: "StreamOptions | None" = None
 
 
@@ -63,8 +68,8 @@ class ImageRequest(BaseModel):
     model: str = DEFAULT_IMAGE_MODEL
     n: int = 1
     size: str = "1024x1024"
-    google_search: bool = False
-    image_search: bool = False
+    google_search: Optional[bool] = None
+    image_search: Optional[bool] = None
 
 
 class ImageUrl(BaseModel):
@@ -124,6 +129,7 @@ class GeminiGenerationConfig(BaseModel):
     mediaResolution: Optional[list[Any] | int | str] = None
     thinkingConfig: Optional[list[Any] | dict[str, Any]] = None
     imageConfig: Optional[dict[str, Any]] = None
+    responseFormat: Optional[dict[str, Any]] = None
 
 
 class GeminiSafetySetting(BaseModel):

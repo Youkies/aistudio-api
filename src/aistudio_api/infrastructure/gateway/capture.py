@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from aistudio_api.config import DEFAULT_TEXT_MODEL
 from aistudio_api.infrastructure.cache.snapshot_cache import SnapshotCache
 from aistudio_api.infrastructure.gateway.request_rewriter import modify_body
+from aistudio_api.infrastructure.gateway.model_routing import resolve_model_route
 from aistudio_api.infrastructure.gateway.session import BrowserSession
 from aistudio_api.infrastructure.gateway.wire_types import AistudioContent, AistudioPart
 
@@ -45,14 +46,15 @@ class RequestCaptureService:
         contents: list[AistudioContent] | None = None,
         force_refresh: bool = False,
     ) -> CapturedRequest | None:
-        template = await self._ensure_template(model)
+        upstream_model = resolve_model_route(model).upstream_id
+        template = await self._ensure_template(upstream_model)
         # 先只走 inlineData 路径，避免 fileData/Drive 上传链路干扰主流程。
         rewritten_contents = contents
         snapshot_contents = rewritten_contents or [self._build_capture_content(prompt=prompt, images=images)]
         snapshot = await self._session.generate_snapshot(snapshot_contents)
         body = modify_body(
             template.body,
-            model=template.model or model,
+            model=template.model or upstream_model,
             prompt=prompt,
             contents=rewritten_contents,
             snapshot=snapshot,
@@ -67,6 +69,7 @@ class RequestCaptureService:
         return captured
 
     async def _ensure_template(self, model: str) -> CapturedRequest:
+        model = resolve_model_route(model).upstream_id
         if model in self._templates:
             return self._templates[model]
 

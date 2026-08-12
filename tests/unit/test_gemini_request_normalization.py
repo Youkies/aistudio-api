@@ -4,6 +4,7 @@ from aistudio_api.api.schemas import GeminiContent, GeminiGenerateContentRequest
 from aistudio_api.application.chat_service import normalize_gemini_request, normalize_openai_tools
 from aistudio_api.api.schemas import ChatRequest
 from aistudio_api.infrastructure.gateway.wire_types import AistudioImageOutputMode
+from aistudio_api.infrastructure.gateway.request_rewriter import TOOLS_TEMPLATES
 
 
 def test_normalize_gemini_request_exposes_generation_config_overrides():
@@ -30,7 +31,7 @@ def test_normalize_gemini_request_exposes_generation_config_overrides():
         ),
     )
 
-    normalized = normalize_gemini_request(req, "models/gemini-3.1-flash-image-preview")
+    normalized = normalize_gemini_request(req, "models/gemini-3.1-flash-image")
 
     assert normalized["generation_config_overrides"] == {
         "stop_sequences": ["6"],
@@ -71,22 +72,14 @@ def test_normalize_gemini_request_maps_official_image_generation_fields():
                     "personGeneration": "",
                 },
             },
-            "tools": [
-                {
-                    "googleSearch": {
-                        "searchTypes": {
-                            "webSearch": {},
-                            "imageSearch": {},
-                        }
-                    }
-                }
-            ],
         }
     )
 
-    normalized = normalize_gemini_request(req, "models/gemini-3.1-flash-image-preview")
+    normalized = normalize_gemini_request(
+        req, "models/gemini-3.1-flash-image-search"
+    )
 
-    assert normalized["tools"] == [[None, None, None, [None, [[], []]]]]
+    assert normalized["tools"] == [[None, None, None, [None, [[]]]]]
     assert normalized["generation_config_overrides"] == {
         "image_output_mode": AistudioImageOutputMode.text_and_image(),
         "thinking_config": [1, None, None, 3],
@@ -133,24 +126,35 @@ def test_normalize_gemini_request_encodes_function_declarations_to_wire_tools():
     ]
 
 
-def test_normalize_gemini_request_applies_gemma_default_tools():
+def test_normalize_gemini_request_keeps_base_gemma_offline():
     req = GeminiGenerateContentRequest(
         contents=[GeminiContent(role="user", parts=[GeminiPart(text="hello")])],
     )
 
     normalized = normalize_gemini_request(req, "models/gemma-4-31b-it")
 
+    assert normalized["tools"] is None
+
+
+def test_normalize_gemini_request_search_alias_injects_web_search():
+    req = GeminiGenerateContentRequest(
+        contents=[GeminiContent(role="user", parts=[GeminiPart(text="hello")])],
+    )
+
+    normalized = normalize_gemini_request(
+        req, "models/gemma-4-31b-it-search"
+    )
+
+    assert normalized["model"] == "models/gemma-4-31b-it"
+    assert normalized["client_model"] == "gemma-4-31b-it-search"
     assert normalized["tools"] == [[None, None, None, [None, [[]]]]]
 
 
-def test_normalize_gemini_request_encodes_builtin_tools_to_wire():
+def test_normalize_gemini_request_encodes_non_network_builtin_tools_to_wire():
     req = GeminiGenerateContentRequest(
         contents=[GeminiContent(role="user", parts=[GeminiPart(text="hello")])],
         tools=[
             {
-                "googleSearch": {},
-                "googleMaps": {},
-                "urlContext": {},
                 "codeExecution": {},
             }
         ],
@@ -160,9 +164,6 @@ def test_normalize_gemini_request_encodes_builtin_tools_to_wire():
 
     assert normalized["tools"] == [
         [[]],
-        [None, None, None, [None, [[]]]],
-        [None, None, None, None, None, None, None, None, None, None, []],
-        [None, None, None, None, None, None, None, []],
     ]
 
 
@@ -176,7 +177,7 @@ def test_normalize_gemini_request_rejects_gemma_unsupported_builtin_tool():
         ],
     )
 
-    with pytest.raises(ValueError, match="not allowed"):
+    with pytest.raises(ValueError, match="Maps and URL Context"):
         normalize_gemini_request(req, "models/gemma-4-31b-it")
 
 
@@ -204,7 +205,89 @@ def test_normalize_gemini_request_rejects_unsupported_person_generation():
     )
 
     with pytest.raises(ValueError, match="personGeneration"):
-        normalize_gemini_request(req, "models/gemini-3.1-flash-image-preview")
+        normalize_gemini_request(req, "models/gemini-3.1-flash-image")
+
+
+@pytest.mark.parametrize("model", ["models/gemini-2.5-pro", "models/gemini-3-pro-image"])
+def test_normalize_gemini_request_allows_empty_thinking_omission_sentinel(model):
+    req = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"thinkingConfig": []},
+        }
+    )
+
+    normalized = normalize_gemini_request(req, model)
+
+    assert normalized["generation_config_overrides"]["thinking_config"] == []
+
+
+@pytest.mark.parametrize(
+    ("model", "thinking_config"),
+    [
+        ("models/gemini-2.5-pro", {"thinkingLevel": "HIGH"}),
+        ("models/gemini-2.5-pro", {"thinkingBudget": 1024}),
+        ("models/gemini-2.5-flash", [1, None, None, 3]),
+        ("models/gemini-3-pro-image", {"thinkingLevel": "MINIMAL"}),
+        ("models/gemini-3-pro-image", [1, None, None, 4]),
+    ],
+)
+def test_normalize_gemini_request_rejects_configured_thinking_without_supported_wire(
+    model,
+    thinking_config,
+):
+    req = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"thinkingConfig": thinking_config},
+        }
+    )
+
+    with pytest.raises(ValueError, match="thinking"):
+        normalize_gemini_request(req, model)
+
+
+def test_normalize_gemini_request_uses_pro_defaults_without_tools_or_explicit_thinking_level():
+    req = GeminiGenerateContentRequest(
+        contents=[GeminiContent(role="user", parts=[GeminiPart(text="draw a cat")])],
+    )
+
+    normalized = normalize_gemini_request(req, "models/gemini-3-pro-image")
+
+    assert normalized["tools"] is None
+    assert normalized["generation_config_overrides"] == {
+        "image_output_mode": AistudioImageOutputMode.text_and_image(),
+    }
+
+
+def test_normalize_gemini_request_reports_invalid_thinking_level_as_value_error():
+    req = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "IMPOSSIBLE"}},
+        }
+    )
+
+    with pytest.raises(ValueError, match="unsupported thinking level"):
+        normalize_gemini_request(req, "models/gemini-3.5-flash")
+
+
+def test_normalize_gemini_request_rejects_image_search_for_pro_image():
+    req = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "draw a cat"}]}],
+            "tools": [
+                {
+                    "googleSearch": {
+                        "searchTypes": {"imageSearch": {}},
+                    }
+                }
+            ],
+        }
+    )
+
+    with pytest.raises(ValueError, match="model ID ending in '-search'"):
+        normalize_gemini_request(req, "models/gemini-3-pro-image")
 
 
 def test_normalize_gemini_request_maps_official_text_model_fields():
@@ -239,20 +322,14 @@ def test_normalize_gemini_request_maps_official_text_model_fields():
                     "threshold": "BLOCK_MEDIUM_AND_ABOVE",
                 },
             ],
-            "tools": [
-                {"urlContext": {}},
-                {"codeExecution": {}},
-                {"googleSearch": {}},
-            ],
+            "tools": [{"codeExecution": {}}],
         }
     )
 
     normalized = normalize_gemini_request(req, "models/gemini-3.5-flash")
 
     assert normalized["tools"] == [
-        [None, None, None, None, None, None, None, []],
         [[]],
-        [None, None, None, [None, [[]]]],
     ]
     assert normalized["generation_config_overrides"] == {
         "thinking_config": [1, None, None, 3],
@@ -319,3 +396,61 @@ def test_normalize_openai_tools_omits_required_from_function_schema_wire():
 
     schema = normalize_openai_tools(req.tools)[0][1][0][2]
     assert len(schema) <= 7 or schema[7] is None
+
+
+def test_gemini_external_defaults_keep_code_execution_but_cannot_restore_search(
+    tmp_path,
+    monkeypatch,
+):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        """
+model_defaults:
+  profiles:
+    - name: gemini_models
+      match:
+        prefixes: [gemini-]
+      default_tools: [google_search, code_execution]
+"""
+    )
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(config_path))
+    req = GeminiGenerateContentRequest.model_validate(
+        {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
+    )
+
+    base = normalize_gemini_request(req, "models/gemini-3.5-flash")
+    search = normalize_gemini_request(req, "models/gemini-3.5-flash-search")
+
+    assert base["tools"] == [TOOLS_TEMPLATES["code_execution"]]
+    assert search["tools"] == [
+        TOOLS_TEMPLATES["code_execution"],
+        TOOLS_TEMPLATES["google_search"],
+    ]
+
+
+def test_gemini_explicit_empty_tools_disable_safe_external_defaults(
+    tmp_path,
+    monkeypatch,
+):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        """
+model_defaults:
+  profiles:
+    - name: gemini_models
+      match:
+        prefixes: [gemini-]
+      default_tools: [code_execution]
+"""
+    )
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(config_path))
+    req = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "tools": [],
+        }
+    )
+
+    normalized = normalize_gemini_request(req, "models/gemini-3.5-flash")
+
+    assert normalized["tools"] == []

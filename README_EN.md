@@ -38,7 +38,7 @@ Google AI Studio Playground reverse proxy. Supports Google Membership (Pro/Ultra
 - **Streaming Output** — Returns real-time results via SSE streaming
 - **Multi-turn Conversations** — Properly maintains alternating `user`/`model` structure
 - **Image Input** — Supports base64 inline encoding and HTTP URLs, single or multiple images
-- **Google Search** — Real-time web search via `googleSearchRetrieval`
+- **Google Search** — Select the matching `-search` model variant; base models stay offline
 - **Thinking Process** — Returns the model's thinking process via the `thinking` field
 - **Image Generation** — Generates images using Gemini image models
 - **Anti-detection** — Built-in Camoufox / CloakBrowser (default) fingerprint evasion
@@ -101,6 +101,12 @@ Visit `https://myaccount.google.com/`, copy cookies, and import them. Only teste
 
 ![alt text](image/cookie.png)
 
+### Managed Profile bundles
+
+Portable Profiles must be built inside the exact `linux/amd64` CloakBrowser image used by the service. Credentials, TOTP material, proxy authorization, and both 32-byte keys are accepted only through builder standard input; native Windows/Roxy user-data directories are not a supported interchange format. Check `GET /management/profile-bundles/capabilities` before upload. Bundle schema 2 authenticates build readiness inside the AES-GCM manifest. A `project_api_key_required` or exact `restarted_profile_probe_generate_botguard_failed` bundle can only remain a blocked candidate and is rejected by the AccountStore activation boundary. Decryption alone never activates a Profile.
+
+An interactive page opening successfully, or one automated probe failing, is not by itself proof of account authorization. Enrollment records only fixed safe stage codes and never creates, imports, or selects a Cloud Project/API key.
+
 ## Usage Examples
 
 ### OpenAI-Compatible API
@@ -134,20 +140,56 @@ curl http://localhost:8080/v1/chat/completions \
 # List Models
 curl http://localhost:8080/v1/models \
   -H "Authorization: Bearer your-secret-token"
+
+# OpenAI-style image generation; size must be published for the selected model
+curl http://localhost:8080/v1/images/generations \
+  -H "Authorization: Bearer your-secret-token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemini-3-pro-image",
+    "prompt": "A blue square centered on a white background",
+    "n": 1,
+    "size": "1376x768"
+  }'
 ```
 
 ### Gemini-Native API
 
+Native clients may pass the key as the `x-goog-api-key` header, the `?key=` query parameter, or `Authorization: Bearer`. The query form is redacted in the access log.
+
 ```bash
-# Web Search
-curl http://localhost:8080/v1beta/models/gemini-3-flash-preview:generateContent \
+# Model listing, used by native clients for discovery
+curl "http://localhost:8080/v1beta/models?key=your-secret-token"
+
+# Web Search: select the matching -search model; do not pass an explicit search tool
+curl http://localhost:8080/v1beta/models/gemini-3-flash-preview-search:generateContent \
+  -H "x-goog-api-key: your-secret-token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "contents": [{"role": "user", "parts": [{"text": "How is the weather in Shanghai today?"}]}]
+  }'
+
+# Pro Image uses its built-in thinking behavior; omit an explicit thinkingLevel
+curl http://localhost:8080/v1beta/models/gemini-3-pro-image:generateContent \
   -H "Authorization: Bearer your-secret-token" \
   -H "Content-Type: application/json" \
   -d '{
-    "contents": [{"role": "user", "parts": [{"text": "How is the weather in Shanghai today?"}]}],
-    "tools": [{"googleSearchRetrieval": {}}]
+    "contents": [{"role": "user", "parts": [{"text": "Generate a blue square"}]}],
+    "tools": [],
+    "generationConfig": {
+      "responseModalities": ["TEXT", "IMAGE"],
+      "responseFormat": {"image": {"aspectRatio": "16:9", "imageSize": "2K"}}
+    }
   }'
 ```
+
+Image options are validated against each model; arbitrary pixels are never rounded to a nearby aspect ratio:
+
+- `gemini-3.1-flash-image`: `512`, `1K`, `2K`, `4K`; ratios `1:1`, `1:4`, `1:8`, `2:3`, `3:2`, `3:4`, `4:1`, `4:3`, `4:5`, `5:4`, `8:1`, `9:16`, `16:9`, `21:9`.
+- `gemini-3-pro-image`: `1K`, `2K`, `4K`; ratios `1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `4:5`, `5:4`, `9:16`, `16:9`, `21:9`. Pro does not support `512` or Image Search.
+- Gemini-native requests may use either `generationConfig.responseFormat.image` or `generationConfig.imageConfig`; if both are present they must match exactly.
+- OpenAI `size` accepts published pixel dimensions. Legacy `1792x1024`, `1024x1792`, `1365x1024`, `1024x1365`, `1536x1024`, and `1024x1536` remain ratio/tier aliases; the model determines the actual output pixels.
+- Flash `21:9 / 512` currently returns `784x336` through AI Studio, while Google's current table spells it `792x168`. Both `size` inputs are accepted and map to the same selector; callers should expect the observed `784x336` output.
 
 ### Python (OpenAI SDK)
 
@@ -179,17 +221,29 @@ python3 main.py client "What is in this picture?" -a photo.jpg
 python3 main.py client "Draw a cat" --image --save cat.png
 ```
 
+`--search` is a compatibility option that maps the selected base model to its matching `-search` variant. You may instead pass `--model gemini-3-flash-preview-search` directly. Do not combine `--search` with a model that already has the suffix.
+
 ## Supported Models
 
-| Model | ID | Default Google Search | Description |
-|-------|----|-----------------------|-------------|
-| Gemma 4 31B | `gemma-4-31b-it` | ✅ | Default text model |
-| Gemma 4 26B A4B | `gemma-4-26b-a4b-it` | ✅ | MoE, 4B active |
-| Gemini 3 Flash | `gemini-3-flash-preview` | ❌ | Fast |
-| Gemini 3.1 Pro | `gemini-3.1-pro-preview` | ❌ | |
-| Gemini 3.1 Flash Lite | `gemini-3.1-flash-lite` | ❌ | |
-| Gemini 3.1 Flash Image | `gemini-3.1-flash-image-preview` | ❌ | Default image model, Pro/Ultra only |
-| Gemini 3 Pro Image | `gemini-3-pro-image-preview` | ❌ | |
+| Model | Base ID (offline) | Web-search ID | Description |
+|-------|-------------------|---------------|-------------|
+| Gemma 4 31B | `gemma-4-31b-it` | `gemma-4-31b-it-search` | Default text model |
+| Gemma 4 26B A4B | `gemma-4-26b-a4b-it` | `gemma-4-26b-a4b-it-search` | MoE, 4B active |
+| Gemini 3 Flash | `gemini-3-flash-preview` | `gemini-3-flash-preview-search` | Fast |
+| Gemini 3.6 Flash | `gemini-3.6-flash` | `gemini-3.6-flash-search` | Current Flash workhorse |
+| Gemini 3.5 Flash | `gemini-3.5-flash` | `gemini-3.5-flash-search` | |
+| Gemini 3.1 Pro | `gemini-3.1-pro-preview` | `gemini-3.1-pro-preview-search` | |
+| Gemini 3.1 Flash Lite | `gemini-3.1-flash-lite` | `gemini-3.1-flash-lite-search` | |
+| Gemini 2.5 Pro | `gemini-2.5-pro` | `gemini-2.5-pro-search` | Uses upstream dynamic thinking |
+| Gemini Pro Latest | `gemini-pro-latest` | `gemini-pro-latest-search` | Tracks the upstream latest alias |
+| Gemini Flash Latest | `gemini-flash-latest` | `gemini-flash-latest-search` | Tracks the upstream latest alias |
+| Gemini Flash Lite Latest | `gemini-flash-lite-latest` | `gemini-flash-lite-latest-search` | Tracks the upstream latest alias |
+| Gemini 3.1 Flash Image | `gemini-3.1-flash-image` | `gemini-3.1-flash-image-search` | Default image model; MINIMAL thinking; search variant enables web search only |
+| Gemini 3 Pro Image | `gemini-3-pro-image` | `gemini-3-pro-image-search` | Text-and-image; search variant enables web search only |
+
+`gemini-3.1-flash-live-preview` and `gemini-3.1-flash-tts-preview` do not have `-search` variants. Every base ID stays offline; Google Search, `googleSearchRetrieval`, and OpenAI search flags cannot replace the suffix. Image `-search` variants currently enable web search only—not Image Search—because image-search attribution metadata is not yet passed through in responses.
+
+Thinking is enabled by default for every model that supports it. Models with a configurable level use `HIGH`, Flash Image uses `MINIMAL`, while Gemini 2.5 and Pro Image omit the incompatible level wire and retain their upstream dynamic/fixed thinking defaults. Omitting that field does not disable thinking.
 
 ## Configuration
 
@@ -198,11 +252,15 @@ Configure via environment variables or a `.env` file:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `AISTUDIO_PORT` | `8080` | API service port |
+| `AISTUDIO_BROWSER` | `chromium` | Browser backend: CloakBrowser Chromium or Camoufox Firefox |
+| `AISTUDIO_CAMOUFOX_LAUNCH_MODE` | `wrapper` | Persistent Camoufox contract; `plain` is an A/B mode using Playwright with the pinned Camoufox binary, with per-generation mode isolation |
 | `AISTUDIO_CAMOUFOX_PORT` | `9222` | Camoufox debug port |
+| `AISTUDIO_ACCOUNTS_DIR` | `data/accounts` | Account registry/Profile root; use a separate root for bulk browser-contract A/B migrations |
 | `AISTUDIO_PROXY` | None | Browser proxy address |
 | `AISTUDIO_API_KEY` | None | API authentication key (enables Bearer / X-API-Key auth when set) |
 | `AISTUDIO_DEFAULT_TEXT_MODEL` | `gemma-4-31b-it` | Default chat model |
-| `AISTUDIO_DEFAULT_IMAGE_MODEL` | `gemini-3.1-flash-image-preview` | Default image model |
+| `AISTUDIO_PLAYGROUND_BOOTSTRAP_MODEL` | Same as `AISTUDIO_DEFAULT_TEXT_MODEL` | Dedicated Profile bootstrap and readiness model; defaults to the upstream request model |
+| `AISTUDIO_DEFAULT_IMAGE_MODEL` | `gemini-3.1-flash-image` | Default image model |
 | `AISTUDIO_CAMOUFOX_HEADLESS` | `1` | Run browser in headless mode |
 | `AISTUDIO_TIMEOUT_REPLAY` | `120` | Request timeout (seconds) |
 | `AISTUDIO_TIMEOUT_STREAM` | `120` | Stream timeout (seconds) |
@@ -210,6 +268,8 @@ Configure via environment variables or a `.env` file:
 | `AISTUDIO_ACCOUNT_ROTATION_MODE` | `round_robin` | Rotation mode: `round_robin`, `lru`, `least_rl` |
 | `AISTUDIO_ACCOUNT_COOLDOWN_SECONDS` | `60` | Cooldown duration after rate limit (seconds) |
 | `AISTUDIO_DUMP_RAW_RESPONSE` | `0` | Save raw responses to disk (for debugging) |
+
+Plain Camoufox has been exercised only in the pinned Linux Docker/Zeabur image, including launch, close, and same-Profile restart. Native Windows and macOS launches have not been accepted as production-supported paths.
 
 ### Model Configuration
 
@@ -220,7 +280,7 @@ It is currently used for:
 - Setting default behaviors for `gemma` / `gemini` / image models separately
 - Supplementing `generation_config` default values for specific models
 - Controlling which wire indexes to clear for certain image models
-- Configuring default tools, such as `google_search`
+- Configuring non-networked model defaults; web search is selected through public `-search` model variants
 - Configuring `safety_settings`
 
 Built-in example in the repo:
@@ -233,12 +293,6 @@ model_defaults:
         contains:
           - image
       is_image_model: true
-      generation_config_defaults:
-        response_mime_type: null
-        image_output_mode: image_only
-        thinking_config:
-          level: MINIMAL
-          mode: 1
       clear_generation_config_indexes:
         - 7
         - 13
@@ -249,8 +303,6 @@ model_defaults:
       match:
         prefixes:
           - gemma-
-      default_tools:
-        - google_search
       safety_settings:
         Harassment: 5
         Hate: 5
@@ -267,7 +319,22 @@ model_defaults:
         Sexually Explicit: 5
         Dangerous Content: 5
 
-  models: {}
+  models:
+    gemini-3.1-flash-image:
+      default_tools: []
+      generation_config_defaults:
+        response_mime_type: null
+        image_output_mode: image_only
+        thinking_config:
+          level: MINIMAL
+          mode: 1
+
+    gemini-3-pro-image:
+      default_tools: []
+      generation_config_defaults:
+        response_mime_type: null
+        image_output_mode: text_and_image
+      use_upstream_default_thinking: true
 ```
 
 `match` supports three matching modes:
@@ -294,7 +361,7 @@ You can also override settings for a single model:
 ```yaml
 model_defaults:
   models:
-    gemini-3.1-flash-image-preview:
+    gemini-3.1-flash-image:
       generation_config_defaults:
         image_output_mode: text_and_image
         media_resolution: HIGH
@@ -328,6 +395,7 @@ Notes:
 
 - Text models will propagate this config group down to AI Studio wire requests.
 - `safety_off=true` will directly set all four categories to `5`.
+- `AISTUDIO_FORCE_SAFETY_OFF` defaults to `1`, which pins all four categories to `5` (OFF) even when a client sends stricter `safetySettings`. Set it to `0` to honour client input.
 - The default image model config sets `disable_safety_settings: true`, so image models will clear safety setting fields.
 
 ## Docker Image CI

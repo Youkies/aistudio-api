@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import secrets
 import sys
@@ -22,6 +23,10 @@ from aistudio_api.infrastructure.browser.browser_engine import (
 from aistudio_api.infrastructure.browser.camoufox_manager import CamoufoxManager
 
 logger = logging.getLogger("aistudio.login")
+
+_VISIBLE_LOCATOR_TOTAL_TIMEOUT = 3.0
+_VISIBLE_LOCATOR_ATTEMPT_TIMEOUT = 0.25
+_VISIBLE_LOCATOR_POLL_INTERVAL = 0.1
 
 
 class LoginStatus(str, Enum):
@@ -142,13 +147,31 @@ class LoginService:
     async def _find_visible_locator(self, page, selectors: list[str]):
         if not selectors:
             return None
-        combined_selector = ", ".join(selectors)
-        locator = page.locator(combined_selector).first
-        try:
-            await locator.wait_for(state="visible", timeout=3000)
-            return locator
-        except Exception:
-            return None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _VISIBLE_LOCATOR_TOTAL_TIMEOUT
+        while True:
+            for selector in selectors:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return None
+                try:
+                    locator = page.locator(selector).first
+                    async with asyncio.timeout(
+                        min(_VISIBLE_LOCATOR_ATTEMPT_TIMEOUT, remaining)
+                    ):
+                        visible = locator.is_visible()
+                        if inspect.isawaitable(visible):
+                            visible = await visible
+                    if visible is True:
+                        return locator
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    continue
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(_VISIBLE_LOCATOR_POLL_INTERVAL, remaining))
 
     def _supports_switch_login_method(self, step: TerminalLoginStep) -> bool:
         return step.phase in {"totp", "ootp", "dp"} or step.kind == "phone"
@@ -322,6 +345,16 @@ class LoginService:
 
         phase_step = self._step_from_phase(phase) if phase else None
         if phase_step is not None:
+            # Google can replace the identifier form before its SPA URL catches
+            # up.  A visible successor control is stronger evidence than the
+            # stale ``/identifier`` path; forcing the phase-derived email step
+            # here makes transition polling wait forever on the old signature.
+            if (
+                phase == "identifier"
+                and dom_step is not None
+                and dom_step.kind != "email"
+            ):
+                return dom_step
             if phase_step.kind == "selection":
                 if dom_step is not None and dom_step.options:
                     dom_step.prompt = phase_step.prompt
@@ -485,17 +518,20 @@ class LoginService:
             "button:has-text('试试其他方式')",
             "button:has-text('尝试其他方式')",
             "button:has-text('其他方式')",
+            "button:has-text('Tentar de outra forma')",
             "div[role='button']:has-text('Try another way')",
             "div[role='button']:has-text('try another way')",
             "div[role='button']:has-text('Try another option')",
             "div[role='button']:has-text('试试其他方式')",
             "div[role='button']:has-text('尝试其他方式')",
             "div[role='button']:has-text('其他方式')",
+            "div[role='button']:has-text('Tentar de outra forma')",
             "a:has-text('Try another way')",
             "a:has-text('try another way')",
             "a:has-text('试试其他方式')",
             "a:has-text('尝试其他方式')",
             "a:has-text('其他方式')",
+            "a:has-text('Tentar de outra forma')",
         ]
         locator = await self._find_visible_locator(page, selectors)
         if locator is not None:
@@ -525,6 +561,7 @@ class LoginService:
                         "试试其他方式",
                         "尝试其他方式",
                         "其他方式",
+                        "tentar de outra forma",
                     ];
                     const nodes = Array.from(document.querySelectorAll("button, div[role='button'], a"));
                     const hit = nodes.find((el) => visible(el) && targets.some((target) => text(el).includes(target)));

@@ -16,10 +16,21 @@ __pycache__
 dist
 build
 .pytest_cache
+.venv/
 
 # Environment (use .env.example as reference, mount .env at runtime)
 .env
 .env.local
+
+# Authentication material must never enter the remote build context
+data/
+data2/
+.ai_memory/
+**/auth.json
+**/credentials.json
+**/registry.json
+**/profile/
+**/profiles/
 
 # Logs
 *.log

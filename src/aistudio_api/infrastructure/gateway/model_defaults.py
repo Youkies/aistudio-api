@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,7 @@ from .wire_types import (
     MediaResolution,
     ThinkingLevel,
 )
+from .model_routing import NETWORK_TOOL_NAMES, resolve_model_route
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[4]
 _DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config.yaml"
@@ -36,6 +37,7 @@ class ModelDefaults:
     clear_generation_config_indexes: tuple[int, ...] = ()
     safety_settings: tuple[tuple[Any, ...], ...] | None = None
     disable_safety_settings: bool = False
+    use_upstream_default_thinking: bool = False
     specified_fields: frozenset[str] = frozenset()
 
     def generation_config_overrides(self) -> dict[str, Any]:
@@ -60,6 +62,10 @@ class ModelDefaults:
             clear_generation_config_indexes=merged_indexes,
             safety_settings=other.safety_settings if other.safety_settings is not None else self.safety_settings,
             disable_safety_settings=self.disable_safety_settings or other.disable_safety_settings,
+            use_upstream_default_thinking=(
+                self.use_upstream_default_thinking
+                or other.use_upstream_default_thinking
+            ),
             specified_fields=self.specified_fields | other.specified_fields,
         )
 
@@ -81,6 +87,11 @@ class ModelDefaults:
                 other.disable_safety_settings
                 if "disable_safety_settings" in other.specified_fields
                 else self.disable_safety_settings
+            ),
+            use_upstream_default_thinking=(
+                other.use_upstream_default_thinking
+                if "use_upstream_default_thinking" in other.specified_fields
+                else self.use_upstream_default_thinking
             ),
             specified_fields=self.specified_fields | other.specified_fields,
         )
@@ -196,6 +207,9 @@ def _defaults_from_mapping(raw: dict[str, Any] | None) -> ModelDefaults:
         clear_generation_config_indexes=tuple(int(v) for v in (raw.get("clear_generation_config_indexes", ()) or ())),
         safety_settings=_coerce_safety_settings(raw.get("safety_settings")),
         disable_safety_settings=bool(raw.get("disable_safety_settings", False)),
+        use_upstream_default_thinking=bool(
+            raw.get("use_upstream_default_thinking", False)
+        ),
         specified_fields=frozenset(raw.keys()),
     )
 
@@ -219,18 +233,17 @@ def _default_config() -> dict[str, Any]:
                     "name": "image_models",
                     "match": {"contains": ["image"]},
                     "is_image_model": True,
-                    "generation_config_defaults": {
-                        "response_mime_type": None,
-                        "image_output_mode": "image_only",
-                        "thinking_config": {"level": "MINIMAL", "mode": 1},
-                    },
                     "clear_generation_config_indexes": [7, 13, 17],
                     "disable_safety_settings": True,
                 },
                 {
+                    "name": "gemini_2_5_models",
+                    "match": {"prefixes": ["gemini-2.5-"]},
+                    "use_upstream_default_thinking": True,
+                },
+                {
                     "name": "gemma_models",
                     "match": {"prefixes": ["gemma-"]},
-                    "default_tools": ["google_search"],
                     "safety_settings": {
                         "Harassment": 5,
                         "Hate": 5,
@@ -249,7 +262,24 @@ def _default_config() -> dict[str, Any]:
                     },
                 },
             ],
-            "models": {},
+            "models": {
+                "gemini-3.1-flash-image": {
+                    "default_tools": [],
+                    "generation_config_defaults": {
+                        "response_mime_type": None,
+                        "image_output_mode": "image_only",
+                        "thinking_config": {"level": "MINIMAL", "mode": 1},
+                    },
+                },
+                "gemini-3-pro-image": {
+                    "default_tools": [],
+                    "generation_config_defaults": {
+                        "response_mime_type": None,
+                        "image_output_mode": "text_and_image",
+                    },
+                    "use_upstream_default_thinking": True,
+                },
+            },
         }
     }
 
@@ -298,7 +328,7 @@ def _compiled_model_overrides(config_path: str) -> dict[str, ModelDefaults]:
 
 
 def resolve_model_defaults(model: str, *, config_path: str | os.PathLike[str] | None = None) -> ModelDefaults:
-    normalized = _normalize_model_name(model)
+    normalized = resolve_model_route(model).upstream_id
     resolved_path = str(_resolve_config_path(config_path))
     profiles = _compiled_profiles(resolved_path)
     resolved = ModelDefaults()
@@ -309,11 +339,30 @@ def resolve_model_defaults(model: str, *, config_path: str | os.PathLike[str] | 
     if override is not None:
         resolved = resolved.overridden(override)
 
+    # These are protocol compatibility constraints, not user-configurable
+    # preferences. Keep them active even when AISTUDIO_CONFIG_FILE replaces the
+    # repository profiles or a local override tries to disable the flag.
+    if normalized in {"gemini-3.1-flash-image", "gemini-3-pro-image"}:
+        resolved = replace(resolved, is_image_model=True)
+    if normalized.startswith("gemini-2.5-") or normalized == "gemini-3-pro-image":
+        resolved = replace(resolved, use_upstream_default_thinking=True)
+
+    # Search is selected exclusively by the public ``-search`` model route.
+    # Strip every network-capable default even when an external config file
+    # tries to put it back on a base model. Non-network defaults such as Code
+    # Execution remain configurable.
+    filtered_network_defaults = tuple(
+        tool
+        for tool in resolved.default_tools
+        if str(tool).strip().lower() not in NETWORK_TOOL_NAMES
+    )
+    if filtered_network_defaults != resolved.default_tools:
+        resolved = replace(resolved, default_tools=filtered_network_defaults)
+
     if resolved.is_image_model:
         allowed = {"google_search", "image_search", "google_search_and_image_search"}
         filtered = tuple(t for t in resolved.default_tools if t in allowed)
         if filtered != resolved.default_tools:
-            from dataclasses import replace
             resolved = replace(resolved, default_tools=filtered)
 
     return resolved

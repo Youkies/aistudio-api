@@ -10,6 +10,10 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from aistudio_api.api.request_runtime import (
+    RequestRuntimeError,
+    get_current_request_binding,
+)
 from aistudio_api.api.response_models import (
     HealthResponse,
     ImageGenerationResponse,
@@ -19,23 +23,106 @@ from aistudio_api.api.response_models import (
     StatsTotalsResponse,
 )
 from aistudio_api.api.state import runtime_state
-from aistudio_api.infrastructure.gateway.client import AIStudioClient
+from aistudio_api.application.runtime_pool import RuntimePoolError
+from aistudio_api.infrastructure.gateway.image_capabilities import (
+    get_image_capabilities,
+    resolve_openai_image_size,
+)
+from aistudio_api.infrastructure.gateway.model_routing import resolve_model_route
 from aistudio_api.infrastructure.gateway.wire_types import AistudioPart
 
 logger = logging.getLogger("aistudio.server")
 MAX_RETRIES = 3
 
 
-def validate_image_request_options(*, size: str, n: int) -> None:
+class _NoopRequestGate:
+    """Shared stateless context; RuntimePool owns request admission."""
+
+    __slots__ = ()
+
+    async def __aenter__(self) -> "_NoopRequestGate":
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: object | None,
+    ) -> bool:
+        return False
+
+
+_REQUEST_GATE = _NoopRequestGate()
+
+
+def validate_image_request_options(
+    *,
+    model: str,
+    size: str,
+    n: int,
+    google_search: bool = False,
+    image_search: bool = False,
+) -> None:
     if n != 1:
         raise HTTPException(
             400,
             detail={"message": "Only n=1 is currently supported", "type": "invalid_request_error"},
         )
-    if AIStudioClient.resolve_image_size(size) is None:
+    try:
+        route = resolve_model_route(model)
+    except ValueError as exc:
         raise HTTPException(
             400,
-            detail={"message": f"Unsupported image size '{size}'", "type": "invalid_request_error"},
+            detail={"message": str(exc), "type": "invalid_request_error"},
+        ) from exc
+    capabilities = get_image_capabilities(route.upstream_id)
+    if capabilities is None:
+        raise HTTPException(
+            400,
+            detail={"message": f"Unsupported image model '{model}'", "type": "invalid_request_error"},
+        )
+    if resolve_openai_image_size(model, size) is None:
+        raise HTTPException(
+            400,
+            detail={
+                "message": f"Unsupported image size '{size}' for model '{capabilities.model}'",
+                "type": "invalid_request_error",
+            },
+        )
+    if google_search and not capabilities.supports_google_search:
+        raise HTTPException(
+            400,
+            detail={
+                "message": f"Google Search is not supported for model '{capabilities.model}'",
+                "type": "invalid_request_error",
+            },
+        )
+    if image_search and not capabilities.supports_image_search:
+        raise HTTPException(
+            400,
+            detail={
+                "message": f"Image Search is not supported for model '{capabilities.model}'",
+                "type": "invalid_request_error",
+            },
+        )
+    if not route.search_enabled and (google_search or image_search):
+        raise HTTPException(
+            400,
+            detail={
+                "message": (
+                    f"Search options are not accepted for base image model '{route.public_id}'; "
+                    f"use '{route.public_id}-search'"
+                ),
+                "type": "invalid_request_error",
+            },
+        )
+    if route.search_enabled and image_search:
+        raise HTTPException(
+            400,
+            detail={
+                "message": f"Image Search is not supported for search model '{route.public_id}'",
+                "type": "invalid_request_error",
+            },
         )
 
 
@@ -49,59 +136,56 @@ async def build_inline_image_parts(image_files: list) -> list[AistudioPart]:
 
 
 async def try_switch_account() -> bool:
-    """尝试切换到下一个可用账号。返回是否成功切换。"""
-    rotator = runtime_state.rotator
-    if rotator is None:
+    """Preserve the upstream retry contract while switching RuntimePool slots."""
+
+    try:
+        binding = get_current_request_binding()
+    except RequestRuntimeError:
         return False
 
-    next_account = await rotator.get_next_account()
-    if next_account is None:
+    try:
+        await binding.rotate("rate_limited")
+        replacement = await binding.client()
+    except (RequestRuntimeError, RuntimePoolError, TimeoutError):
         return False
-
-    account_service = runtime_state.account_service
-    client = runtime_state.client
-    if not all([account_service, client]):
-        return False
-
-    result = await account_service.activate_account(
-        next_account.id,
-        client._session,
-        runtime_state.snapshot_cache,
-        None,  # skip lock — caller already holds it
-        keep_snapshot_cache=False,
-    )
-    return result is not None
+    return replacement is not None
 
 
-def require_busy_lock():
-    busy_lock = runtime_state.busy_lock
-    if busy_lock is None:
-        raise HTTPException(503, detail={"message": "Server not ready", "type": "service_unavailable"})
-    if busy_lock.locked():
-        raise HTTPException(429, detail={"message": "Server is busy", "type": "rate_limit_exceeded"})
-    return busy_lock
+def require_busy_lock() -> _NoopRequestGate:
+    """Return the compatibility context used by existing protocol handlers."""
+
+    return _REQUEST_GATE
 
 
 async def ensure_active_account(attempt: int) -> None:
+    """Acquire the request-local runtime at the same point as upstream."""
+
     if attempt != 0:
         return
-    account_svc = runtime_state.account_service
-    if account_svc and not account_svc.get_active_account():
-        await try_switch_account()
+    try:
+        binding = get_current_request_binding()
+        client = await binding.client()
+        if client is None:
+            raise RequestRuntimeError("the request runtime has no client")
+    except (RequestRuntimeError, RuntimePoolError, TimeoutError) as exc:
+        raise HTTPException(
+            503,
+            detail={
+                "message": "No inference runtime is available",
+                "type": "service_unavailable",
+            },
+        ) from exc
 
 
 def record_rotator_event(event: str) -> None:
-    rotator = runtime_state.rotator
-    account_service = runtime_state.account_service
-    account = account_service.get_active_account() if account_service else None
-    if not rotator or account is None:
-        return
-    if event == "success":
-        rotator.record_success(account.id)
-    elif event == "rate_limited":
-        rotator.record_rate_limited(account.id)
-    elif event == "error":
-        rotator.record_error(account.id)
+    """Compatibility hook for the original handlers.
+
+    RuntimePool state transitions happen in ``try_switch_account``.  Keeping
+    this synchronous and side-effect free preserves the original protocol
+    handlers without adding new auth/transient retry semantics.
+    """
+
+    del event
 
 
 def image_response(output: Any) -> ImageGenerationResponse:

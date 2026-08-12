@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 
+from aistudio_api.config import DEFAULT_IMAGE_MODEL
 from aistudio_api.application.api_service import handle_chat, handle_image_edit, handle_image_generation
 from aistudio_api.api.response_models import (
     ImageGenerationResponse,
@@ -12,27 +13,32 @@ from aistudio_api.api.response_models import (
     OpenAIChatCompletionResponse,
 )
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
+from aistudio_api.infrastructure.gateway.model_routing import (
+    SEARCH_CAPABLE_MODEL_IDS,
+    search_model_id,
+)
 
 from .dependencies import get_client
 from .schemas import ChatRequest, ImageRequest
 
 router = APIRouter()
 
-MODELS = [
+_BASE_MODELS = [
     # Gemma 4 系列
     {"id": "gemma-4-31b-it", "object": "model", "created": 1700000000, "owned_by": "google"},
     {"id": "gemma-4-26b-a4b-it", "object": "model", "created": 1700000000, "owned_by": "google"},
     # Gemini 3 系列
     {"id": "gemini-3-flash-preview", "object": "model", "created": 1700000000, "owned_by": "google"},
+    {"id": "gemini-3.6-flash", "object": "model", "created": 1700000000, "owned_by": "google"},
     {"id": "gemini-3.5-flash", "object": "model", "created": 1700000000, "owned_by": "google"},
     {"id": "gemini-3.1-pro-preview", "object": "model", "created": 1700000000, "owned_by": "google"},
     {"id": "gemini-3.1-flash-lite", "object": "model", "created": 1700000000, "owned_by": "google"},
-    {"id": "gemini-3.1-flash-image-preview", "object": "model", "created": 1700000000, "owned_by": "google"},
-    {"id": "gemini-3-pro-image-preview", "object": "model", "created": 1700000000, "owned_by": "google"},
+    {"id": "gemini-3.1-flash-image", "object": "model", "created": 1700000000, "owned_by": "google"},
+    {"id": "gemini-3-pro-image", "object": "model", "created": 1700000000, "owned_by": "google"},
     {"id": "gemini-3.1-flash-live-preview", "object": "model", "created": 1700000000, "owned_by": "google"},
     {"id": "gemini-3.1-flash-tts-preview", "object": "model", "created": 1700000000, "owned_by": "google"},
     # Gemini 2.5 系列
-    # {"id": "gemini-2.5-pro", "object": "model", "created": 1700000000, "owned_by": "google"},
+    {"id": "gemini-2.5-pro", "object": "model", "created": 1700000000, "owned_by": "google"},
     # {"id": "gemini-2.5-flash", "object": "model", "created": 1700000000, "owned_by": "google"},
     # {"id": "gemini-2.5-flash-lite", "object": "model", "created": 1700000000, "owned_by": "google"},
     # {"id": "gemini-2.5-flash-image", "object": "model", "created": 1700000000, "owned_by": "google"},
@@ -61,8 +67,28 @@ MODELS = [
     # {"id": "lyria-3-clip-preview", "object": "model", "created": 1700000000, "owned_by": "google"},
     # # Robotics
     # {"id": "gemini-robotics-er-1.6-preview", "object": "model", "created": 1700000000, "owned_by": "google"},
-] 
-MODELS = [ModelCardResponse(**model) for model in MODELS]
+]
+
+
+def _with_search_variants(models: list[dict]) -> list[dict]:
+    base_ids = {model["id"] for model in models}
+    missing = set(SEARCH_CAPABLE_MODEL_IDS) - base_ids
+    if missing:
+        raise RuntimeError(
+            "Search-capable models missing from the public catalog: "
+            + ", ".join(sorted(missing))
+        )
+
+    expanded: list[dict] = []
+    searchable = set(SEARCH_CAPABLE_MODEL_IDS)
+    for model in models:
+        expanded.append(model)
+        if model["id"] in searchable:
+            expanded.append({**model, "id": search_model_id(model["id"])})
+    return expanded
+
+
+MODELS = [ModelCardResponse(**model) for model in _with_search_variants(_BASE_MODELS)]
 
 MODEL_IDS = {m.id for m in MODELS}
 
@@ -95,7 +121,7 @@ async def image_edits(
     prompt: str = Form(...),
     image: list[UploadFile] | None = File(None),
     mask: UploadFile | None = File(None),
-    model: str = Form("gemini-3.1-flash-image-preview"),
+    model: str = Form(DEFAULT_IMAGE_MODEL),
     n: int = Form(1),
     size: str = Form("1024x1024"),
     client: AIStudioClient = Depends(get_client),

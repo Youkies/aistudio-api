@@ -90,6 +90,14 @@
               <div class="cfg-ctrl"><input class="cfg-num" type="password" x-model="auth.token"
                   placeholder="留空则不发送"></div>
             </div>
+            <div class="cfg-item">
+              <div class="cfg-info">
+                <div class="cfg-name">管理密钥</div>
+                <div class="cfg-desc">账号管理接口用；未配置时用 API Token 也可以</div>
+              </div>
+              <div class="cfg-ctrl"><input class="cfg-num" type="password" x-model="auth.managementKey"
+                  placeholder="可留空"></div>
+            </div>
             <div class="cfg-sep"></div>
             <div class="cfg-item">
               <div class="cfg-info">
@@ -105,22 +113,6 @@
                       <div class="cselect-opt" :class="{active:cfg.thinking===v}"
                         @click="cfg.thinking=v;openSelect=null"
                         x-text="v==='off'?'关闭':v==='low'?'低':v==='medium'?'中':v==='high'?'高':v"></div>
-                    </template></div>
-                </div>
-              </div>
-            </div>
-            <div class="cfg-item">
-              <div class="cfg-info">
-                <div class="cfg-name">谷歌搜索 (Search)</div>
-                <div class="cfg-desc">启用联网搜索功能</div>
-              </div>
-              <div class="cfg-ctrl">
-                <div class="cselect" :class="{open:openSelect==='search'}" @click.stop>
-                  <div class="cselect-btn" @click="toggleSelect('search',$event)" tabindex="0"><span
-                      x-text="cfg.search==='on'?'开启':'关闭'"></span><span class="arrow"></span></div>
-                  <div class="cselect-menu"><template x-for="v in ['off','on']">
-                      <div class="cselect-opt" :class="{active:cfg.search===v}" @click="cfg.search=v;openSelect=null"
-                        x-text="v==='on'?'开启':'关闭'"></div>
                     </template></div>
                 </div>
               </div>
@@ -267,20 +259,68 @@
         <div class="page-pad">
           <div class="stat-grid">
             <div class="stat-card">
-              <div class="slabel">当前激活账号</div>
-              <div class="sval" x-text="activeAccount.email||'暂无'"></div>
+              <div class="slabel">运行时就绪</div>
+              <div class="sval" x-text="`${readiness.ready_runtimes||0} / ${readiness.target_runtimes||0}`"></div>
+              <div class="ssub">
+                <span class="badge" :class="readiness.status==='ready'?'badge-green':'badge-red'"
+                  x-text="readiness.status==='ready'?'就绪':'未就绪'"></span>
+                <span x-text="`并发中 ${readiness.in_flight||0}`"></span>
+              </div>
             </div>
             <div class="stat-card">
-              <div class="slabel">轮询模式</div>
-              <div class="sval" x-text="rotationMode==='round_robin'?'顺序轮询':rotationMode"></div>
+              <div class="slabel">账号池</div>
+              <div class="sval" x-text="`${summary.active||0} / ${summary.total||0}`"></div>
+              <div class="ssub" x-text="`候选 ${summary.candidate||0} · 未登录 ${summary.unprovisioned||0}`"></div>
             </div>
             <div class="stat-card">
               <div class="slabel">总请求数</div>
               <div class="sval" x-text="totalReqs"></div>
+              <div class="ssub" x-text="`成功 ${totalSuccess} · 成功率 ${successRate}`"></div>
             </div>
             <div class="stat-card">
               <div class="slabel">429 频率限制数</div>
               <div class="sval sval-amber" x-text="totalRL"></div>
+              <div class="ssub" x-text="`错误 ${totalErrors}`"></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head"><span>账号用量</span><span style="font-size:13px;color:var(--muted)">按请求数排序</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>账号</th>
+                    <th>请求</th>
+                    <th>成功</th>
+                    <th>429</th>
+                    <th>错误</th>
+                    <th>运行时</th>
+                    <th>最后使用</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <template x-for="a in accountsByUsage" :key="a.account_id">
+                    <tr>
+                      <td>
+                        <div style="font-weight:500" x-text="a.email||a.account_id"></div>
+                        <div class="mono-sub" x-text="shortId(a.account_id)"></div>
+                      </td>
+                      <td x-text="a.usage.requests||0"></td>
+                      <td><span class="badge badge-green" x-text="a.usage.success||0"></span></td>
+                      <td><span class="badge" :class="(a.usage.rate_limited||0)>0?'badge-red':'badge-gray'"
+                          x-text="a.usage.rate_limited||0"></span></td>
+                      <td x-text="a.usage.errors||0"></td>
+                      <td><span class="badge" :class="runtimeBadge(a.runtime_status)"
+                          x-text="runtimeLabel(a.runtime_status)"></span></td>
+                      <td style="font-size:13px;color:var(--muted)" x-text="fmtDate(a.last_used)"></td>
+                    </tr>
+                  </template>
+                  <tr x-show="!accountsByUsage.length">
+                    <td colspan="7" style="text-align:center;color:var(--muted);padding:24px">暂无账号用量</td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
           </div>
           <div class="card">
@@ -322,117 +362,295 @@
     <!-- Accounts -->
     <div class="page-wrap" :class="{active:view==='accounts'}">
       <div class="scroll-area">
-        <div class="page-pad">
-          <div
-            style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:24px">
-            <h1 style="font-size:24px;font-weight:700">账号管理</h1>
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button class="btn" @click="cookieModal.open=true">导入 Cookies</button>
-              <button class="btn btn-primary" :disabled="loginInProgress" @click="addAccount()"
-                x-text="loginInProgress?'登录中...':'+ 登录账号'"></button>
+        <div class="page-pad page-pad-wide">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">账号管理</h1>
+              <p class="page-sub">账号、密码、2FA 均以明文展示，便于直接核对账号状态。</p>
+            </div>
+            <div class="page-actions">
+              <button class="btn" :disabled="accountsLoading" @click="loadAccounts()"
+                x-text="accountsLoading?'刷新中...':'刷新'"></button>
+              <button class="btn" :disabled="batchBusy||!pendingLoginCount" @click="loginBatch()"
+                x-text="batchBusy?'排队中...':`批量登录 ${pendingLoginCount}`"></button>
+              <button class="btn btn-primary" @click="openBulkModal()">+ 批量添加账号</button>
             </div>
           </div>
-          <div class="card" style="margin-bottom:24px">
-            <div class="card-head">轮询设置</div>
-            <div style="padding:20px;display:flex;flex-wrap:wrap;gap:16px;align-items:end">
-              <div>
-                <div style="font-size:13px;color:var(--muted);margin-bottom:4px">模式</div>
-                <div class="cselect" :class="{open:openSelect==='rotMode'}" @click.stop>
-                  <div class="cselect-btn" @click="toggleSelect('rotMode',$event)" tabindex="0" style="min-width:130px">
-                    <span
-                      x-text="rotCfg.mode==='round_robin'?'顺序轮询':rotCfg.mode==='lru'?'最近最少使用 (LRU)':rotCfg.mode==='least_rl'?'最小频率限制':'未知'"></span><span
-                      class="arrow"></span></div>
-                  <div class="cselect-menu"><template x-for="v in ['round_robin','lru','least_rl']">
-                      <div class="cselect-opt" :class="{active:rotCfg.mode===v}" @click="rotCfg.mode=v;openSelect=null"
-                        x-text="v==='round_robin'?'顺序轮询':v==='lru'?'最近最少使用 (LRU)':v==='least_rl'?'最小频率限制':v"></div>
-                    </template></div>
+
+          <div class="stat-grid stat-grid-compact">
+            <div class="stat-card">
+              <div class="slabel">账号总数</div>
+              <div class="sval" x-text="summary.total||0"></div>
+            </div>
+            <div class="stat-card">
+              <div class="slabel">已激活 · 冷库存</div>
+              <div class="sval" x-text="summary.active||0"></div>
+              <div class="ssub">磁盘上有可用 Profile</div>
+            </div>
+            <div class="stat-card">
+              <div class="slabel">热池 · 正在服务</div>
+              <div class="sval" x-text="`${runtimeReady} / ${runtimeTarget}`"></div>
+              <div class="ssub">同时存活的浏览器上限</div>
+            </div>
+            <div class="stat-card">
+              <div class="slabel">登录队列</div>
+              <div class="sval" x-text="summary.jobs_pending||0"></div>
+              <div class="ssub" x-text="`并发 ${enrollmentConcurrency}`"></div>
+            </div>
+            <div class="stat-card">
+              <div class="slabel">候选 / 未登录</div>
+              <div class="sval" x-text="`${summary.candidate||0} / ${summary.unprovisioned||0}`"></div>
+            </div>
+            <div class="stat-card">
+              <div class="slabel">429 / 错误</div>
+              <div class="sval sval-amber" x-text="`${summary.rate_limited||0} / ${summary.errors||0}`"></div>
+            </div>
+          </div>
+
+          <div class="notice notice-info">
+            登录成功只代表账号进入<strong>冷库存</strong>（磁盘上有可用 Profile）。服务只维持
+            <strong x-text="runtimeTarget"></strong> 个热运行时，后台每 30 秒补位一次；热池满了以后，新激活的账号会一直等待，直到某个热槽退休。
+          </div>
+
+          <div class="acc-toolbar">
+            <input class="acc-search" x-model="accountFilter.text" placeholder="搜索邮箱、备注或账号 ID">
+            <div class="chip-row">
+              <template x-for="f in accountFilters" :key="f.id">
+                <button class="chip" :class="{active:accountFilter.status===f.id}"
+                  @click="accountFilter.status=f.id"><span x-text="f.label"></span><span class="chip-count"
+                    x-text="countByFilter(f.id)"></span></button>
+              </template>
+            </div>
+          </div>
+
+          <div class="notice notice-auth" x-show="authRequired" x-cloak>
+            <span>账号管理需要鉴权：填入管理密钥（<code>AISTUDIO_MANAGEMENT_KEY</code>）或 API Token。</span>
+            <div class="notice-form">
+              <input class="modal-input" type="password" x-model="auth.managementKey" placeholder="管理密钥"
+                @keydown.enter="retryAuth()">
+              <button class="btn btn-sm btn-primary" @click="retryAuth()">保存并重试</button>
+            </div>
+          </div>
+
+          <div class="notice" x-show="!identityReady && !authRequired" x-cloak>
+            未配置 <code>AISTUDIO_IDENTITY_KEY</code>，无法导入账号：账号 ID 由该密钥推导，缺失会导致重启后账号对不上。
+          </div>
+
+          <div class="acc-grid">
+            <template x-for="a in filteredAccounts" :key="a.account_id">
+              <div class="acc-card" :class="{disabled:!a.enabled}">
+                <div class="acc-card-head">
+                  <div class="acc-avatar" x-text="(a.email||'?').slice(0,1).toUpperCase()"></div>
+                  <div class="acc-title">
+                    <div class="acc-email" x-text="a.email||'(无凭据)'" @click="copy(a.email)"></div>
+                    <div class="mono-sub" x-text="shortId(a.account_id)" @click="copy(a.account_id)"></div>
+                  </div>
+                  <span class="badge" :class="lifecycleBadge(a.lifecycle)" x-text="lifecycleLabel(a.lifecycle)"></span>
                 </div>
+
+                <div class="acc-creds">
+                  <div class="cred-row">
+                    <span class="cred-key">密码</span>
+                    <span class="cred-val" x-text="a.password||'—'"></span>
+                    <button class="copy-btn" x-show="a.password" @click="copy(a.password)" title="复制">⧉</button>
+                  </div>
+                  <div class="cred-row">
+                    <span class="cred-key">2FA</span>
+                    <span class="cred-val" x-text="a.totp_secret||'—'"></span>
+                    <template x-if="a.totp_code">
+                      <span class="totp-code" @click="copy(a.totp_code)"><span x-text="a.totp_code"></span><span
+                          class="totp-ttl" x-text="`${a.totp_expires_in}s`"></span></span>
+                    </template>
+                    <button class="copy-btn" x-show="a.totp_secret" @click="copy(a.totp_secret)" title="复制密钥">⧉</button>
+                  </div>
+                  <div class="cred-row">
+                    <span class="cred-key">恢复邮箱</span>
+                    <span class="cred-val" x-text="a.recovery_email||'—'"></span>
+                    <button class="copy-btn" x-show="a.recovery_email" @click="copy(a.recovery_email)"
+                      title="复制">⧉</button>
+                  </div>
+                  <div class="cred-row">
+                    <span class="cred-key">代理</span>
+                    <span class="cred-val" x-text="a.proxy_url||'—'"></span>
+                    <button class="copy-btn" x-show="a.proxy_url" @click="copy(a.proxy_url)" title="复制">⧉</button>
+                  </div>
+                  <div class="cred-row" x-show="a.note">
+                    <span class="cred-key">备注</span>
+                    <span class="cred-val" x-text="a.note"></span>
+                  </div>
+                </div>
+
+                <div class="acc-metrics">
+                  <div class="metric">
+                    <span class="mlabel">请求</span><span class="mval" x-text="a.usage.requests||0"></span>
+                  </div>
+                  <div class="metric">
+                    <span class="mlabel">成功</span><span class="mval mval-green" x-text="a.usage.success||0"></span>
+                  </div>
+                  <div class="metric">
+                    <span class="mlabel">429</span><span class="mval"
+                      :class="{'mval-amber':(a.usage.rate_limited||0)>0}" x-text="a.usage.rate_limited||0"></span>
+                  </div>
+                  <div class="metric">
+                    <span class="mlabel">错误</span><span class="mval" :class="{'mval-red':(a.usage.errors||0)>0}"
+                      x-text="a.usage.errors||0"></span>
+                  </div>
+                </div>
+
+                <div class="acc-foot">
+                  <div class="acc-state">
+                    <span class="badge" :class="runtimeBadge(a.runtime_status)"
+                      x-text="runtimeLabel(a.runtime_status)"></span>
+                    <span class="badge badge-gray" x-show="a.job_state" x-text="jobLabel(a)"></span>
+                    <span class="badge badge-gray" x-show="!a.enabled">已停用</span>
+                  </div>
+                  <div class="acc-actions">
+                    <button class="btn btn-sm" :disabled="loggingIn===a.account_id||!a.has_credentials"
+                      @click="loginAccount(a)" x-text="loggingIn===a.account_id?'提交中...':'登录'"></button>
+                    <button class="btn btn-sm" x-show="a.has_credentials" @click="openEditModal(a)">编辑</button>
+                    <button class="btn btn-sm btn-danger" @click="deleteAccount(a)">删除</button>
+                  </div>
+                </div>
+                <div class="acc-time" x-text="a.last_used?`最后使用 ${fmtDate(a.last_used)}`:'本次启动后未使用'"></div>
               </div>
-              <div>
-                <div style="font-size:13px;color:var(--muted);margin-bottom:4px">冷却时间 (秒)</div><input type="number"
-                  x-model.number="rotCfg.cooldown"
-                  style="width:80px;padding:8px;border:1px solid var(--border);border-radius:8px;font-size:14px"
-                  min="0">
-              </div>
-              <button class="btn" @click="saveRotation()">保存设置</button>
-              <button class="btn" @click="forceNext()">强制切换</button>
-            </div>
+            </template>
           </div>
-          <div class="card">
-            <div class="card-head"><span>账号池</span><span style="font-size:13px;color:var(--muted)"
-                x-text="accountRows.length+' 个账号'"></span></div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>邮箱</th>
-                    <th>请求</th>
-                    <th>成功</th>
-                    <th>429</th>
-                    <th>状态</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <template x-for="a in accountRows" :key="a.id">
-                    <tr>
-                      <td>
-                        <div style="font-weight:500" x-text="a.email||a.name||a.id"></div>
-                        <div style="font-size:12px;color:var(--muted);font-family:monospace" x-text="a.id"></div>
-                      </td>
-                      <td x-text="a.requests||0"></td>
-                      <td><span class="badge badge-green" x-text="a.success||0"></span></td>
-                      <td><span class="badge" :class="(a.rate_limited||0)>0?'badge-red':'badge-gray'"
-                          x-text="a.rate_limited||0"></span></td>
-                      <td><span class="badge badge-green" x-show="a.id===activeId">激活</span><span
-                          class="badge badge-gray" x-show="a.id!==activeId">待命</span></td>
-                      <td><button class="btn btn-sm" x-show="a.id!==activeId"
-                          @click="activateAccount(a.id)">手动激活</button></td>
-                    </tr>
-                  </template>
-                  <tr x-show="!accountRows.length">
-                    <td colspan="6" style="text-align:center;color:var(--muted);padding:24px">暂无账号</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
+          <div class="empty" x-show="!filteredAccounts.length" x-cloak>
+            <span x-text="accounts.length?'没有符合筛选条件的账号':'账号池为空，点击右上角批量添加账号'"></span>
           </div>
         </div>
       </div>
     </div>
   </div>
-  <!-- Cookie Import Modal -->
-  <div class="modal-overlay" x-show="cookieModal.open" x-cloak @click.self="cookieModal.open=false"
-    x-transition.opacity>
-    <div class="modal" x-show="cookieModal.open" x-transition>
+  <!-- Bulk Add Modal -->
+  <div class="modal-overlay" x-show="bulkModal.open" x-cloak @click.self="bulkModal.open=false" x-transition.opacity>
+    <div class="modal modal-lg" x-show="bulkModal.open" x-transition>
       <div class="modal-head">
-        <span>导入 Cookies</span>
-        <button class="modal-close" @click="cookieModal.open=false">&times;</button>
+        <span>批量添加账号</span>
+        <button class="modal-close" @click="bulkModal.open=false">&times;</button>
       </div>
       <div class="modal-body">
         <div class="modal-field">
-          <label>Cookie 字符串 <span style="color:var(--muted);font-weight:400">(每行一个或用分号分隔)</span></label>
-          <textarea class="modal-textarea" x-model="cookieModal.cookies"
-            placeholder="SID=xxx; SSID=xxx; HSID=xxx; ...&#10;或每行一个：&#10;SID=xxx&#10;SSID=xxx&#10;HSID=xxx"
-            rows="8"></textarea>
+          <label>账号文本 <span style="color:var(--muted);font-weight:400">每行一个</span></label>
+          <textarea class="modal-textarea" x-model="bulkModal.text" @input="bulkModal.parsed=null"
+            placeholder="user@gmail.com----密码----恢复邮箱----2FA密钥&#10;支持分隔符：---- ——— —— — 制表符 ||| || |&#10;第三、四段按内容识别，恢复邮箱与 2FA 顺序可互换，多余字段忽略"
+            rows="10"></textarea>
         </div>
-        <div style="display:flex;gap:12px">
-          <div class="modal-field" style="flex:1">
-            <label>账号名称 <span style="color:var(--muted);font-weight:400">(可选)</span></label>
-            <input class="modal-input" x-model="cookieModal.name" placeholder="My Account">
-          </div>
-          <div class="modal-field" style="flex:1">
-            <label>邮箱 <span style="color:var(--muted);font-weight:400">(可选)</span></label>
-            <input class="modal-input" x-model="cookieModal.email" placeholder="user@gmail.com">
-          </div>
+        <div class="modal-field">
+          <label>默认代理 <span style="color:var(--muted);font-weight:400">可选，仅用于行内没写代理的账号</span></label>
+          <input class="modal-input" x-model="bulkModal.proxy" @input="bulkModal.parsed=null"
+            placeholder="host:port:user:pass 或 socks5://user:pass@host:port">
         </div>
+        <label class="check-row">
+          <input type="checkbox" x-model="bulkModal.autoLogin">
+          <span>导入后立即排队登录<span style="color:var(--muted)"
+              x-text="` · 每次最多 ${enrollmentConcurrency} 个账号同时开浏览器，其余排队`"></span></span>
+        </label>
+
+        <template x-if="bulkModal.parsed">
+          <div class="parse-result">
+            <div class="parse-head">
+              <span x-text="`解析成功 ${bulkModal.parsed.accounts.length} 个`"></span>
+              <span class="parse-bad" x-show="bulkModal.parsed.issues.length"
+                x-text="`忽略 ${bulkModal.parsed.issues.length} 行`"></span>
+            </div>
+            <div class="table-wrap parse-table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>邮箱</th>
+                    <th>密码</th>
+                    <th>恢复邮箱</th>
+                    <th>2FA</th>
+                    <th>代理</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <template x-for="row in bulkModal.parsed.accounts" :key="row.line_number">
+                    <tr>
+                      <td x-text="row.line_number"></td>
+                      <td x-text="row.email"></td>
+                      <td x-text="row.password"></td>
+                      <td x-text="row.recovery_email||'—'"></td>
+                      <td x-text="row.totp_secret||'—'"></td>
+                      <td x-text="row.proxy_url||'—'"></td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+            <div class="parse-issues" x-show="bulkModal.parsed.issues.length">
+              <template x-for="issue in bulkModal.parsed.issues" :key="issue.line_number">
+                <div x-text="`第 ${issue.line_number} 行：${issueLabel(issue.reason)}${issue.email?' ('+issue.email+')':''}`">
+                </div>
+              </template>
+            </div>
+          </div>
+        </template>
+
+        <template x-if="bulkModal.result">
+          <div class="parse-result">
+            <div class="parse-head">
+              <span
+                x-text="`新增 ${bulkModal.result.created} · 更新 ${bulkModal.result.updated} · 失败 ${bulkModal.result.failed}`"></span>
+              <span x-show="bulkModal.autoLogin" x-text="`已排队登录 ${bulkModal.result.queued}`"></span>
+            </div>
+            <div class="parse-issues" x-show="bulkModal.autoLogin && bulkModal.result.queued < bulkModal.result.results.length">
+              <template x-for="row in bulkModal.result.results.filter(r=>r.login&&r.login!=='queued')"
+                :key="row.line_number">
+                <div x-text="`${row.email}：${loginStatusLabel(row.login)}`"></div>
+              </template>
+            </div>
+          </div>
+        </template>
       </div>
       <div class="modal-foot">
-        <button class="btn" @click="cookieModal.open=false">取消</button>
-        <button class="btn btn-primary" :disabled="cookieModal.importing" @click="importCookies()">
-          <span x-show="!cookieModal.importing">导入</span>
-          <span x-show="cookieModal.importing">导入中...</span>
-        </button>
+        <button class="btn" @click="bulkModal.open=false">关闭</button>
+        <button class="btn" :disabled="bulkModal.busy||!bulkModal.text.trim()" @click="previewBulk()">解析预览</button>
+        <button class="btn btn-primary" :disabled="bulkModal.busy||!bulkModal.text.trim()" @click="importBulk()"
+          x-text="bulkModal.busy?'处理中...':'导入'"></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Account Modal -->
+  <div class="modal-overlay" x-show="editModal.open" x-cloak @click.self="editModal.open=false" x-transition.opacity>
+    <div class="modal" x-show="editModal.open" x-transition>
+      <div class="modal-head">
+        <span x-text="editModal.email"></span>
+        <button class="modal-close" @click="editModal.open=false">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-field">
+          <label>密码</label>
+          <input class="modal-input" x-model="editModal.password">
+        </div>
+        <div class="modal-field">
+          <label>2FA 密钥</label>
+          <input class="modal-input" x-model="editModal.totp_secret" placeholder="base32">
+        </div>
+        <div class="modal-field">
+          <label>恢复邮箱</label>
+          <input class="modal-input" x-model="editModal.recovery_email">
+        </div>
+        <div class="modal-field">
+          <label>代理</label>
+          <input class="modal-input" x-model="editModal.proxy_url"
+            placeholder="host:port:user:pass 或 socks5://user:pass@host:port">
+        </div>
+        <div class="modal-field">
+          <label>备注</label>
+          <input class="modal-input" x-model="editModal.note">
+        </div>
+        <label class="check-row">
+          <input type="checkbox" x-model="editModal.enabled"><span>启用（停用后不允许发起登录）</span>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" @click="editModal.open=false">取消</button>
+        <button class="btn btn-primary" :disabled="editModal.busy" @click="saveEdit()"
+          x-text="editModal.busy?'保存中...':'保存'"></button>
       </div>
     </div>
   </div>

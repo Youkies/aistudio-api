@@ -19,9 +19,8 @@ docs/
 /capture_*
 chromium-profile/
 botguard-fork/
-scripts/
+scripts/*
+!scripts/bench_runtime.py
 data2/
-.ai_memory
 .antigravitycli
 chrome-headless
-

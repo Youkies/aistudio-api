@@ -11,9 +11,11 @@ from typing import Any, Optional
 
 import httpx
 
-from aistudio_api.config import DEFAULT_IMAGE_MODEL
+from aistudio_api.config import DEFAULT_IMAGE_MODEL, DEFAULT_TEXT_MODEL
 from aistudio_api.domain.errors import RequestError
+from aistudio_api.infrastructure.gateway.image_capabilities import normalize_gemini_image_options
 from aistudio_api.infrastructure.gateway.model_defaults import resolve_model_defaults
+from aistudio_api.infrastructure.gateway.model_routing import ModelRoute, resolve_model_route
 from aistudio_api.infrastructure.gateway.request_rewriter import build_tools_from_names
 from aistudio_api.infrastructure.gateway.wire_types import (
     AistudioContent,
@@ -57,6 +59,7 @@ def url_to_file(url: str, tmp_dir: str = "/tmp") -> str:
 
 
 def normalize_chat_request(messages, requested_model: str, tmp_dir: str = "/tmp") -> dict:
+    route = resolve_model_route(requested_model)
     system_texts: list[str] = []
     contents: list[AistudioContent] = []
     capture_texts: list[str] = []
@@ -135,12 +138,15 @@ def normalize_chat_request(messages, requested_model: str, tmp_dir: str = "/tmp"
             capture_images.extend(image_paths)
 
     capture_prompt = "\n".join(capture_texts) if capture_texts else "你好"
-    model = requested_model
-    if model.startswith("gpt-") or model.startswith("openai/"):
-        model = DEFAULT_IMAGE_MODEL if saw_images else requested_model
+    effective_route = route
+    if (route.upstream_id.startswith("gpt-") or route.upstream_id.startswith("openai/")) and saw_images:
+        effective_route = resolve_model_route(DEFAULT_IMAGE_MODEL)
+    model = effective_route.upstream_id
 
     return {
         "model": model,
+        "public_model": effective_route.public_id,
+        "client_model": effective_route.public_id,
         "system_instruction": "\n".join(system_texts) if system_texts else None,
         "contents": contents or [AistudioContent(role="user", parts=[AistudioPart(text="你好")])],
         "capture_prompt": capture_prompt,
@@ -257,101 +263,49 @@ def _normalize_gemini_modalities(value: Any) -> AistudioImageOutputMode | None:
     return AistudioImageOutputMode.image_only()
 
 
-def _normalize_gemini_thinking_config(value: Any) -> list[Any] | dict[str, Any]:
-    if value is None or isinstance(value, list):
+def _normalize_gemini_thinking_config(
+    value: Any,
+    *,
+    model: str,
+) -> list[Any] | dict[str, Any]:
+    normalized_model = model.removeprefix("models/").lower()
+    is_gemini_25 = normalized_model.startswith("gemini-2.5-")
+    omits_configured_thinking = is_gemini_25 or normalized_model == "gemini-3-pro-image"
+
+    if value is None:
+        return value
+    if isinstance(value, list):
+        if omits_configured_thinking and value:
+            raise ValueError(
+                f"generationConfig.thinkingConfig is not configurable for {normalized_model}"
+            )
         return value
     if not isinstance(value, dict):
         raise ValueError("generationConfig.thinkingConfig must be an object or wire array")
 
+    if omits_configured_thinking:
+        if is_gemini_25:
+            detail = "until the AI Studio thinkingBudget wire is known"
+        else:
+            detail = "because this model uses its upstream default thinking behavior"
+        raise ValueError(
+            f"generationConfig.thinkingLevel/thinkingBudget is not configurable for "
+            f"{normalized_model} {detail}"
+        )
+
     raw_level = value.get("thinkingLevel", value.get("level", ThinkingLevel.HIGH))
     raw_mode = value.get("mode", 1)
-    if isinstance(raw_level, ThinkingLevel):
-        level = raw_level
-    elif isinstance(raw_level, int):
-        level = ThinkingLevel(raw_level)
-    else:
-        level = ThinkingLevel[str(raw_level).strip().upper()]
-    return AistudioThinkingConfig(level=level, mode=int(raw_mode)).to_wire()
-
-
-def _normalize_gemini_image_config(value: Any) -> dict[str, Any]:
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError("generationConfig.imageConfig must be an object")
-
-    aspect_ratio = value.get("aspectRatio")
-    image_size = value.get("imageSize")
-    if isinstance(aspect_ratio, str) and not aspect_ratio.strip():
-        aspect_ratio = None
-    if isinstance(image_size, str):
-        image_size = image_size.strip() or None
-    person_generation = value.get("personGeneration")
-    if person_generation not in (None, ""):
-        raise ValueError("generationConfig.imageConfig.personGeneration is not supported yet")
-
-    normalized: dict[str, Any] = {}
-    if aspect_ratio is not None or image_size is not None:
-        normalized["output_resolution"] = [aspect_ratio, image_size]
-    return normalized
-
-
-def _extract_google_search_tool_names(tool: Any, *, is_image_model: bool) -> list[str]:
-    if tool.googleSearchRetrieval is not None:
-        return ["google_search"]
-
-    config = tool.googleSearch
-    if config is None:
-        return []
-    if not is_image_model or not isinstance(config, dict):
-        return ["google_search"]
-
-    search_types = config.get("searchTypes")
-    if not isinstance(search_types, dict):
-        return ["google_search"]
-
-    web_enabled = search_types.get("webSearch") is not None
-    image_enabled = search_types.get("imageSearch") is not None
-    if web_enabled and image_enabled:
-        return ["google_search_and_image_search"]
-    if image_enabled:
-        return ["image_search"]
-    return ["google_search"]
-
-
-def _filter_default_tools_for_model(tool_names: tuple[str, ...], *, is_image_model: bool) -> list[str]:
-    names = [str(name).strip() for name in tool_names if str(name).strip()]
-    if not is_image_model:
-        return names
-    allowed = {"google_search", "image_search", "google_search_and_image_search"}
-    return [name for name in names if name in allowed]
-
-
-# 内置搜索工具的覆盖关系：复合工具覆盖其组成部分，去重时据此跳过被覆盖的窄工具。
-_BUILTIN_TOOL_COVERS = {
-    "google_search_and_image_search": ("google_search", "image_search"),
-}
-
-
-def _drop_covered_builtin_tools(names: list[str], seen: set[str]) -> list[str]:
-    """从 names 去掉已被 ``seen`` 覆盖或被同批 names 覆盖的内置工具。
-
-    例如 seen 含 google_search_and_image_search 时，google_search 被视为冗余跳过；
-    同一批 names 里两者并存时也只保留复合工具。
-    """
-    have: set[str] = set(seen)
-    result: list[str] = []
-    for name in names:
-        if name in have:
-            continue
-        if any(
-            name in subs and sup in have
-            for sup, subs in _BUILTIN_TOOL_COVERS.items()
-        ):
-            continue
-        result.append(name)
-        have.add(name)
-    return result
+    try:
+        if isinstance(raw_level, ThinkingLevel):
+            level = raw_level
+        elif isinstance(raw_level, int):
+            level = ThinkingLevel(raw_level)
+        else:
+            level = ThinkingLevel[str(raw_level).strip().upper()]
+        mode = int(raw_mode)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("generationConfig.thinkingConfig contains an unsupported thinking level or mode") from exc
+    return AistudioThinkingConfig(level=level, mode=mode).to_wire()
 
 
 _GEMINI_SAFETY_CATEGORY_MAP = {
@@ -391,13 +345,71 @@ def _normalize_gemini_safety_settings(value: Any) -> list[list[Any]]:
     return normalized
 
 
-def normalize_openai_tools(tools) -> list[list] | None:
-    if not tools:
-        return None
+def _tool_choice_is_none(tool_choice: Any) -> bool:
+    if isinstance(tool_choice, str):
+        return tool_choice.lower() == "none"
+    if isinstance(tool_choice, dict):
+        return str(tool_choice.get("type", "")).lower() == "none"
+    return str(getattr(tool_choice, "type", "")).lower() == "none"
+
+
+def _tool_kind(tool: Any) -> tuple[str, str]:
+    return str(getattr(tool, "type", "") or "").strip().lower(), str(
+        getattr(tool, "name", "") or ""
+    ).strip().lower()
+
+
+def _is_search_tool(tool_type: str, name: str) -> bool:
+    return (
+        tool_type.startswith("web_search")
+        or tool_type in {"google_search", "image_search"}
+        or name in {"web_search", "google_search", "image_search"}
+    )
+
+
+def _is_disallowed_location_tool(tool_type: str, name: str) -> bool:
+    return tool_type in {"google_maps", "url_context", "urlcontext"} or name in {
+        "google_maps",
+        "url_context",
+        "urlcontext",
+    }
+
+
+def validate_openai_search_contract(tools, tool_choice: Any, route: ModelRoute) -> None:
+    if route.search_enabled and tools is not None and len(tools) == 0:
+        raise ValueError(f"tools=[] conflicts with search model '{route.public_id}'")
+    if route.search_enabled and _tool_choice_is_none(tool_choice):
+        raise ValueError(f"tool_choice=none conflicts with search model '{route.public_id}'")
+    for tool in tools or []:
+        tool_type, name = _tool_kind(tool)
+        if _is_disallowed_location_tool(tool_type, name):
+            raise ValueError("Google Maps and URL Context tools are not supported")
+        if _is_search_tool(tool_type, name):
+            raise ValueError("Search tools are selected by using a model ID ending in '-search'")
+
+
+def normalize_openai_tools(
+    tools,
+    tool_choice: Any = None,
+    *,
+    route: ModelRoute | None = None,
+) -> list[list] | None:
+    route = route or resolve_model_route(DEFAULT_TEXT_MODEL)
+    validate_openai_search_contract(tools, tool_choice, route)
+    model_defaults = resolve_model_defaults(route.upstream_id)
+    if model_defaults.is_image_model and tools:
+        raise ValueError(
+            f"Function and code tools are not supported for image model '{route.public_id}'"
+        )
 
     function_declarations: list[dict] = []
-    for tool in tools:
-        if tool.type != "function":
+    builtin_tool_names: list[str] = list(route.search_tools)
+    for tool in tools or []:
+        tool_type, _ = _tool_kind(tool)
+        if tool_type in {"code_execution", "code_interpreter"}:
+            builtin_tool_names.append("code_execution")
+            continue
+        if tool_type != "function":
             raise ValueError(f"unsupported tool type: {tool.type}")
         if tool.function is None:
             raise ValueError("tools[].function is required when type=function")
@@ -410,13 +422,23 @@ def normalize_openai_tools(tools) -> list[list] | None:
             }
         )
 
-    if not function_declarations:
-        return None
-
-    return [[None, [encode_function_declaration_to_wire(decl) for decl in function_declarations]]]
+    wire_tools: list[list] = []
+    if function_declarations:
+        wire_tools.append([None, [encode_function_declaration_to_wire(decl) for decl in function_declarations]])
+    if builtin_tool_names:
+        wire_tools.extend(
+            build_tools_from_names(
+                builtin_tool_names,
+                model=route.upstream_id,
+                is_image_model=model_defaults.is_image_model,
+            )
+        )
+    return wire_tools or None
 
 
 def normalize_anthropic_request(req, tmp_dir: str = "/tmp", tool_context: dict[str, dict] | None = None) -> dict:
+    route = resolve_model_route(req.model)
+    _validate_anthropic_search_contract(req.tools, req.tool_choice, route)
     system_text = _anthropic_system_text(req.system)
     contents: list[AistudioContent] = []
     capture_texts: list[str] = [system_text] if system_text else []
@@ -497,10 +519,12 @@ def normalize_anthropic_request(req, tmp_dir: str = "/tmp", tool_context: dict[s
 
     flush_tool_parts()
     capture_prompt = "\n".join(text for text in capture_texts if text) or "你好"
-    model = req.model
+    model = route.upstream_id
 
     return {
         "model": model,
+        "public_model": route.public_id,
+        "client_model": route.public_id,
         "system_instruction": (
             AistudioContent(role="user", parts=[AistudioPart(text=system_text)])
             if system_text
@@ -510,7 +534,7 @@ def normalize_anthropic_request(req, tmp_dir: str = "/tmp", tool_context: dict[s
         "capture_prompt": capture_prompt,
         "capture_images": capture_images or None,
         "cleanup_paths": cleanup_paths,
-        "tools": normalize_anthropic_tools(req.tools, req.tool_choice),
+        "tools": normalize_anthropic_tools(req.tools, req.tool_choice, route=route),
         "temperature": req.temperature,
         "top_p": req.top_p,
         "top_k": req.top_k,
@@ -518,18 +542,37 @@ def normalize_anthropic_request(req, tmp_dir: str = "/tmp", tool_context: dict[s
     }
 
 
-def normalize_anthropic_tools(tools, tool_choice=None) -> list[list] | None:
-    if not tools or (tool_choice and getattr(tool_choice, "type", None) == "none"):
-        return None
+def _validate_anthropic_search_contract(tools, tool_choice, route: ModelRoute) -> None:
+    if route.search_enabled and tools is not None and len(tools) == 0:
+        raise ValueError(f"tools=[] conflicts with search model '{route.public_id}'")
+    if route.search_enabled and _tool_choice_is_none(tool_choice):
+        raise ValueError(f"tool_choice=none conflicts with search model '{route.public_id}'")
+    for tool in tools or []:
+        tool_type, name = _tool_kind(tool)
+        if _is_disallowed_location_tool(tool_type, name):
+            raise ValueError("Google Maps and URL Context tools are not supported")
+        if _is_search_tool(tool_type, name):
+            raise ValueError("Search tools are selected by using a model ID ending in '-search'")
+
+
+def normalize_anthropic_tools(tools, tool_choice=None, *, route: ModelRoute | None = None) -> list[list] | None:
+    route = route or resolve_model_route(DEFAULT_TEXT_MODEL)
+    _validate_anthropic_search_contract(tools, tool_choice, route)
+    model_defaults = resolve_model_defaults(route.upstream_id)
+    if model_defaults.is_image_model and tools:
+        raise ValueError(
+            f"Function and code tools are not supported for image model '{route.public_id}'"
+        )
 
     wire_tools: list[list] = []
+    builtin_tool_names: list[str] = list(route.search_tools)
     function_declarations: list[dict[str, Any]] = []
 
-    for tool in tools:
+    for tool in tools or []:
         tool_type = (tool.type or "").lower()
         name = tool.name or ""
-        if tool_type.startswith("web_search") or name == "web_search":
-            wire_tools.append(TOOLS_TEMPLATES["google_search"])
+        if tool_type in {"code_execution", "code_interpreter"} or name == "code_execution":
+            builtin_tool_names.append("code_execution")
             continue
         if not name:
             continue
@@ -542,6 +585,15 @@ def normalize_anthropic_tools(tools, tool_choice=None) -> list[list] | None:
 
     if function_declarations:
         wire_tools.insert(0, [None, [encode_function_declaration_to_wire(decl) for decl in function_declarations]])
+
+    if builtin_tool_names:
+        wire_tools.extend(
+            build_tools_from_names(
+                builtin_tool_names,
+                model=route.upstream_id,
+                is_image_model=model_defaults.is_image_model,
+            )
+        )
 
     return wire_tools or None
 
@@ -661,7 +713,14 @@ def normalize_gemini_request(req, requested_model: str, tmp_dir: str = "/tmp") -
     if not req.contents:
         raise ValueError("contents is required")
 
-    model = requested_model if requested_model.startswith("models/") else f"models/{requested_model}"
+    route = resolve_model_route(requested_model)
+    validate_gemini_search_contract(req.tools, route)
+    model = route.upstream_wire_id
+    model_defaults = resolve_model_defaults(model)
+    if model_defaults.is_image_model and req.tools:
+        raise ValueError(
+            f"Function and code tools are not supported for image model '{route.public_id}'"
+        )
     contents: list[AistudioContent] = []
     cleanup_paths: list[str] = []
     capture_prompt = "你好"
@@ -731,7 +790,6 @@ def normalize_gemini_request(req, requested_model: str, tmp_dir: str = "/tmp") -
             ],
         )
 
-    model_defaults = resolve_model_defaults(model)
     tools = None
     seen_builtin: set[str] = set()
     if req.tools is not None:
@@ -742,14 +800,8 @@ def normalize_gemini_request(req, requested_model: str, tmp_dir: str = "/tmp") -
                 builtin_tool_names.append("code_execution")
             if tool.functionDeclarations:
                 tools.append([None, [encode_function_declaration_to_wire(decl) for decl in tool.functionDeclarations]])
-            builtin_tool_names.extend(
-                _extract_google_search_tool_names(tool, is_image_model=model_defaults.is_image_model)
-            )
-            if tool.googleMaps is not None:
-                builtin_tool_names.append("google_maps")
-            if tool.urlContext is not None:
-                builtin_tool_names.append("url_context")
             if builtin_tool_names:
+                seen_builtin.update(builtin_tool_names)
                 tools.extend(
                     build_tools_from_names(
                         builtin_tool_names,
@@ -757,20 +809,32 @@ def normalize_gemini_request(req, requested_model: str, tmp_dir: str = "/tmp") -
                         is_image_model=model_defaults.is_image_model,
                     )
                 )
-                seen_builtin.update(builtin_tool_names)
 
-    # 注入 config.yaml 的 default_tools（内置工具，如 google_search）。
-    #   req.tools is None → 客户端没传 tools，注入（原行为）
-    #   req.tools 非空    → 客户端带了自定义工具，也合并 default_tools
-    #                       （之前被跳过，导致模型想用内置工具时不可用）
-    #   req.tools == []   → 客户端明确禁用所有工具，跳过（保留"空数组=禁用"语义）
-    if model_defaults.default_tools and not (req.tools is not None and len(req.tools) == 0):
-        default_tool_names = _filter_default_tools_for_model(
-            model_defaults.default_tools,
+    # Preserve the established Gemini config-default behavior for safe,
+    # non-network builtins. ``resolve_model_defaults`` has already stripped
+    # every network-capable name, so an external config cannot bypass the
+    # public ``-search`` model contract. An explicit empty tools array still
+    # means "disable configurable defaults".
+    if model_defaults.default_tools and not (
+        req.tools is not None and len(req.tools) == 0
+    ):
+        default_tool_names = [
+            name
+            for name in model_defaults.default_tools
+            if name not in seen_builtin
+        ]
+        injected_defaults = build_tools_from_names(
+            default_tool_names,
+            model=model,
             is_image_model=model_defaults.is_image_model,
         )
-        # 去重：跳过请求已显式声明的内置工具，并按覆盖关系去掉被复合工具覆盖的窄工具
-        default_tool_names = _drop_covered_builtin_tools(default_tool_names, seen_builtin)
+        if tools is None:
+            tools = injected_defaults
+        else:
+            tools.extend(injected_defaults)
+
+    if route.search_tools:
+        default_tool_names = list(route.search_tools)
         injected = (
             build_tools_from_names(
                 default_tool_names,
@@ -824,17 +888,26 @@ def normalize_gemini_request(req, requested_model: str, tmp_dir: str = "/tmp") -
             generation_config_overrides["media_resolution"] = generation_config.mediaResolution
         if generation_config.thinkingConfig is not None:
             generation_config_overrides["thinking_config"] = _normalize_gemini_thinking_config(
-                generation_config.thinkingConfig
+                generation_config.thinkingConfig,
+                model=model,
             )
         if generation_config.responseModalities is not None:
             image_output_mode = _normalize_gemini_modalities(generation_config.responseModalities)
             if image_output_mode is not None:
                 generation_config_overrides["image_output_mode"] = image_output_mode
-        if generation_config.imageConfig is not None:
-            generation_config_overrides.update(_normalize_gemini_image_config(generation_config.imageConfig))
+        if generation_config.imageConfig is not None or generation_config.responseFormat is not None:
+            output_resolution = normalize_gemini_image_options(
+                model,
+                image_config=generation_config.imageConfig,
+                response_format=generation_config.responseFormat,
+            )
+            if output_resolution is not None:
+                generation_config_overrides["output_resolution"] = output_resolution
 
     return {
         "model": model,
+        "public_model": route.public_id,
+        "client_model": route.public_id,
         "contents": contents,
         "system_instruction": system_instruction,
         "tools": tools if tools is not None else None,
@@ -848,3 +921,13 @@ def normalize_gemini_request(req, requested_model: str, tmp_dir: str = "/tmp") -
         "max_tokens": generation_config.maxOutputTokens if generation_config else None,
         "generation_config_overrides": generation_config_overrides or None,
     }
+
+
+def validate_gemini_search_contract(tools, route: ModelRoute) -> None:
+    if route.search_enabled and tools is not None and len(tools) == 0:
+        raise ValueError(f"tools=[] conflicts with search model '{route.public_id}'")
+    for tool in tools or []:
+        if tool.googleMaps is not None or tool.urlContext is not None:
+            raise ValueError("Google Maps and URL Context tools are not supported")
+        if tool.googleSearch is not None or tool.googleSearchRetrieval is not None:
+            raise ValueError("Search tools are selected by using a model ID ending in '-search'")

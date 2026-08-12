@@ -19,9 +19,15 @@ from aistudio_api.application.api_service_common import (
     require_busy_lock,
     try_switch_account,
 )
-from aistudio_api.application.chat_service import cleanup_files, normalize_gemini_request
+from aistudio_api.application.chat_service import (
+    cleanup_files,
+    normalize_gemini_request,
+    validate_gemini_search_contract,
+)
 from aistudio_api.domain.errors import AistudioError, AuthError, RequestError, UsageLimitExceeded
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
+from aistudio_api.infrastructure.gateway.model_defaults import resolve_model_defaults
+from aistudio_api.infrastructure.gateway.model_routing import resolve_model_route
 
 
 async def handle_gemini_generate_content(
@@ -31,6 +37,19 @@ async def handle_gemini_generate_content(
     *,
     stream: bool,
 ):
+    try:
+        route = resolve_model_route(model_path)
+        validate_gemini_search_contract(req.tools, route)
+        if (
+            resolve_model_defaults(route.upstream_id).is_image_model
+            and req.tools
+        ):
+            raise ValueError(
+                f"Function and code tools are not supported for image model '{route.public_id}'"
+            )
+    except ValueError as exc:
+        raise HTTPException(400, detail={"message": str(exc), "type": "bad_request"}) from exc
+
     busy_lock = require_busy_lock()
     last_error = None
 
@@ -52,7 +71,7 @@ async def handle_gemini_generate_content(
                     return _build_gemini_streaming_response(client=client, normalized=normalized)
 
                 output = await client.generate_content(
-                    model=normalized["model"],
+                    model=normalized["client_model"],
                     capture_prompt=normalized["capture_prompt"],
                     capture_images=normalized["capture_images"],
                     contents=normalized["contents"],
@@ -68,7 +87,7 @@ async def handle_gemini_generate_content(
                 )
 
                 record_rotator_event("success")
-                runtime_state.record(normalized["model"], "success", output.usage)
+                runtime_state.record(normalized["public_model"], "success", output.usage)
                 return GeminiGenerateContentResponse(
                     candidates=[
                         GeminiCandidateResponse(
@@ -90,7 +109,7 @@ async def handle_gemini_generate_content(
             except ValueError as exc:
                 raise HTTPException(400, detail={"message": str(exc), "type": "bad_request"}) from exc
             except UsageLimitExceeded as exc:
-                runtime_state.record(model_path, "rate_limited")
+                runtime_state.record(normalized["public_model"] if normalized else model_path, "rate_limited")
                 last_error = exc
 
                 record_rotator_event("rate_limited")
@@ -99,12 +118,18 @@ async def handle_gemini_generate_content(
                     continue
                 logger.warning("Gemini 429 限流，无法切换账号")
                 raise HTTPException(429, detail={"message": str(exc), "type": "rate_limit_exceeded"}) from exc
+            except RequestError as exc:
+                runtime_state.record(normalized["public_model"] if normalized else model_path, "errors")
+                record_rotator_event("error")
+                if exc.status == 400:
+                    raise HTTPException(400, detail={"message": str(exc), "type": "bad_request"}) from exc
+                raise HTTPException(500, detail={"message": str(exc), "type": "server_error"}) from exc
             except AistudioError as exc:
-                runtime_state.record(model_path, "errors")
+                runtime_state.record(normalized["public_model"] if normalized else model_path, "errors")
                 record_rotator_event("error")
                 raise HTTPException(500, detail={"message": str(exc), "type": "server_error"}) from exc
             except Exception as exc:
-                runtime_state.record(model_path, "errors")
+                runtime_state.record(normalized["public_model"] if normalized else model_path, "errors")
                 record_rotator_event("error")
                 logger.error("Gemini error: %s", exc, exc_info=True)
                 raise HTTPException(500, detail={"message": str(exc), "type": "server_error"}) from exc
@@ -130,7 +155,7 @@ def _build_gemini_streaming_response(*, client: AIStudioClient, normalized: dict
                     try:
                         has_yielded_data = False
                         async for event_type, text in client.stream_generate_content(
-                            model=normalized["model"],
+                            model=normalized["client_model"],
                             capture_prompt=normalized["capture_prompt"],
                             capture_images=normalized["capture_images"],
                             contents=normalized["contents"],
@@ -213,7 +238,7 @@ def _build_gemini_streaming_response(*, client: AIStudioClient, normalized: dict
                                 final_usage = text if isinstance(text, dict) else None
                         break
                     except UsageLimitExceeded:
-                        runtime_state.record(normalized["model"], "rate_limited")
+                        runtime_state.record(normalized["public_model"], "rate_limited")
                         record_rotator_event("rate_limited")
                         if not has_yielded_data and await try_switch_account():
                             logger.warning("Gemini stream 429 限流，已切换账号，重试 %d/%d", stream_attempt + 1, MAX_RETRIES)
@@ -233,7 +258,7 @@ def _build_gemini_streaming_response(*, client: AIStudioClient, normalized: dict
                         raise
 
                 record_rotator_event("success")
-                runtime_state.record(normalized["model"], "success", final_usage)
+                runtime_state.record(normalized["public_model"], "success", final_usage)
                 if final_usage:
                     yield "data: " + json.dumps(
                         {
@@ -247,7 +272,7 @@ def _build_gemini_streaming_response(*, client: AIStudioClient, normalized: dict
                 logger.error("Gemini stream error: %s", exc, exc_info=True)
                 if not isinstance(exc, UsageLimitExceeded):
                     record_rotator_event("error")
-                runtime_state.record(normalized["model"], "errors")
+                runtime_state.record(normalized["public_model"], "errors")
                 yield "data: " + json.dumps({"error": {"message": str(exc)}}, ensure_ascii=False) + "\n\n"
             finally:
                 cleanup_files(normalized["cleanup_paths"])

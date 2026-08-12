@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
-
+import hmac
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -14,10 +14,17 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from aistudio_api.config import settings
 from aistudio_api.infrastructure.account.account_store import AccountStore
+from aistudio_api.infrastructure.account.identity import (
+    InvalidAccountIdentity,
+    canonicalize_google_email,
+    derive_managed_account_id,
+)
 from aistudio_api.infrastructure.browser.browser_engine import (
+    USE_CONFIGURED_PROXY,
     build_browser_context_options,
     describe_browser_backend,
     is_camoufox_engine,
@@ -33,6 +40,15 @@ AI_STUDIO_URL = "https://aistudio.google.com/prompts/new_chat?model=gemma-4-31b-
 AI_STUDIO_URL_FALLBACK = "https://aistudio.google.com/app/prompts/new_chat"
 GOOGLE_LOGIN_BOOTSTRAP_URL = (
     "https://accounts.google.com/ServiceLogin?continue=https://aistudio.google.com"
+)
+GOOGLE_ACCOUNT_LIST_URL = (
+    "https://accounts.google.com/ListAccounts"
+    "?gpsia=1&source=ChromiumBrowser&json=standard"
+)
+GOOGLE_MY_ACCOUNT_URL = "https://myaccount.google.com/?hl=en"
+_EMAIL_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+    re.IGNORECASE,
 )
 INSTALL_HOOKS_JS = r"""
 mw:((() => {
@@ -136,6 +152,14 @@ DIALOG_CLEANUP_JS = """(() => {
 BOTGUARD_BOOTSTRAP_PROMPT = "say '1'"
 TEMPLATE_CAPTURE_PROMPT = "say 't'"
 
+_IDENTITY_PROBE_TIMEOUT_SECONDS = 75.0
+_IDENTITY_DOCUMENT_TIMEOUT_MS = 5_000
+_IDENTITY_LIST_NAVIGATION_TIMEOUT_MS = 10_000
+_IDENTITY_MYACCOUNT_NAVIGATION_TIMEOUT_MS = 20_000
+_BROWSER_SESSION_CLOSE_TIMEOUT = 10.0
+
+
+
 
 def _clear_worker_event_loop() -> None:
     try:
@@ -145,16 +169,35 @@ def _clear_worker_event_loop() -> None:
 
 
 class BrowserSession:
-    def __init__(self, port: int):
+    def __init__(
+        self,
+        port: int,
+        *,
+        auth_file: str | None = None,
+        stable_fingerprint_key: str | None = None,
+        proxy_url: str | None | object = USE_CONFIGURED_PROXY,
+    ):
         self.port = port
-        self._auth_file = settings.auth_file or self._discover_active_auth_file()
+        self._auth_file = (
+            auth_file
+            if auth_file is not None
+            else settings.auth_file or self._discover_active_auth_file()
+        )
         self._profile_dir = self._derive_profile_dir(self._auth_file)
+        self._stable_fingerprint_key = (
+            stable_fingerprint_key
+            if stable_fingerprint_key is not None
+            else self._discover_generation_fingerprint_key(self._auth_file)
+        )
+        self._proxy_url = proxy_url
+        self._identity_key = settings.identity_key
         self._hook_page = None
         self._ctx = None
         self._browser = None
         self._cf = None
         self._playwright = None
         self._snap_key: str | None = None
+        self._identity_verified_context = None
         self._templates: dict[str, dict[str, Any]] = {}
         self._bootstrap_template: dict[str, Any] | None = None
         self._executor = ThreadPoolExecutor(
@@ -162,6 +205,9 @@ class BrowserSession:
             thread_name_prefix="aistudio-browser",
             initializer=_clear_worker_event_loop,
         )
+        self._executor_shutdown = False
+        self._close_timeout = _BROWSER_SESSION_CLOSE_TIMEOUT
+        self._close_task: asyncio.Task[None] | None = None
 
     async def ensure_context(self):
         return await self._run_sync(self._ensure_browser_sync)
@@ -249,16 +295,77 @@ class BrowserSession:
     async def capture_template(self, model: str) -> dict[str, Any]:
         return await self._run_sync(self._capture_template_sync, model)
 
+    async def clear_templates(self, model: str | None = None) -> None:
+        await self._run_sync(self._clear_templates_sync, model)
+
     async def upload_images(self, image_paths: list[str]) -> list[str]:
         return await self._run_sync(self._upload_images_sync, image_paths)
 
     async def generate_snapshot(self, contents: list[AistudioContent]) -> str:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, lambda: self._generate_snapshot_sync(contents))
+        return await self._run_sync(self._generate_snapshot_sync, contents)
 
     async def close(self) -> None:
-        await self._run_sync(self._close_sync)
-        self._executor.shutdown(wait=True, cancel_futures=False)
+        if self._close_task is None:
+            # Claim shutdown before yielding so concurrent callers share exactly
+            # one close task and cannot enqueue behind a wedged Playwright RPC.
+            close_future = self._submit_sync(self._close_sync)
+            self._executor_shutdown = True
+
+            # The close future intentionally survives the public close deadline:
+            # if another sync RPC owns the sole worker, teardown must remain next
+            # in the queue and run after that RPC eventually releases it.
+            def consume_close_result(completed: asyncio.Future[Any]) -> None:
+                try:
+                    completed.exception()
+                except BaseException:
+                    pass
+
+            close_future.add_done_callback(consume_close_result)
+
+            async def close_once() -> None:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(close_future),
+                        timeout=self._close_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    raise RuntimeError("browser session close timed out") from None
+
+            self._close_task = asyncio.create_task(close_once())
+
+            def finish_close_task(_completed: asyncio.Task[None]) -> None:
+                # This callback also runs when close_once is cancelled before its
+                # first scheduling turn, so executor shutdown cannot be skipped.
+                # Never wait on the event-loop thread, and keep the already-
+                # queued close future intact.
+                self._executor.shutdown(wait=False, cancel_futures=False)
+
+            self._close_task.add_done_callback(finish_close_task)
+
+        close_task = self._close_task
+        caller_cancelled = False
+        while True:
+            try:
+                await asyncio.shield(close_task)
+                break
+            except asyncio.CancelledError:
+                if close_task.done() and close_task.cancelled():
+                    current = asyncio.current_task()
+                    if caller_cancelled or (
+                        current is not None and current.cancelling()
+                    ):
+                        raise
+                    raise RuntimeError("browser session close was cancelled") from None
+                # Shield keeps the single close running.  Repeated caller
+                # cancellation is remembered but cannot skip its bounded budget.
+                caller_cancelled = True
+                continue
+            except Exception:
+                if not caller_cancelled:
+                    raise
+                break
+        if caller_cancelled:
+            raise asyncio.CancelledError
 
     async def send_hooked_request(self, *, body: str, timeout_ms: int) -> tuple[int, bytes]:
         return await self._run_sync(self._send_hooked_request_sync, body, timeout_ms)
@@ -279,7 +386,7 @@ class BrowserSession:
                 loop.call_soon_threadsafe(queue.put_nowait, ("error", e))
                 loop.call_soon_threadsafe(queue.put_nowait, None)
 
-        executor_task = loop.run_in_executor(self._executor, _stream_worker)
+        executor_task = self._submit_sync(_stream_worker)
         try:
             while True:
                 item = await queue.get()
@@ -294,20 +401,45 @@ class BrowserSession:
             await executor_task
 
     async def _run_sync(self, func, *args):
+        return await self._submit_sync(func, *args)
+
+    def _submit_sync(self, func, *args) -> asyncio.Future[Any]:
+        if self._executor_shutdown:
+            raise RuntimeError("browser session is closing")
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, lambda: func(*args))
+        return loop.run_in_executor(self._executor, lambda: func(*args))
 
     @staticmethod
     def _discover_active_auth_file() -> str | None:
         try:
             store = AccountStore()
-            account = store.get_active_account()
-            if account is None:
-                return None
-            path = store.get_auth_path_optional(account.id, require_exists=False)
+            path = store.get_active_auth_path()
             return str(path) if path is not None else None
         except Exception:
             return None
+
+    @staticmethod
+    def _discover_generation_fingerprint_key(auth_file: str | None) -> str | None:
+        if not auth_file:
+            return None
+        manifest_path = Path(auth_file).resolve().parent / "manifest.json"
+        if not manifest_path.is_file():
+            return None
+        try:
+            value = json.loads(manifest_path.read_text(encoding="utf-8")).get(
+                "fingerprint_key"
+            )
+        except Exception:
+            return None
+        return str(value) if value else None
+
+    @staticmethod
+    def _resolve_account_meta_path(auth_file: str) -> Path | None:
+        auth_parent = Path(auth_file).resolve().parent
+        candidates = [auth_parent / "meta.json"]
+        if auth_parent.parent.name == "generations":
+            candidates.append(auth_parent.parent.parent / "meta.json")
+        return next((path for path in candidates if path.is_file()), None)
 
     @staticmethod
     def _derive_profile_dir(auth_file: str | None) -> str | None:
@@ -533,9 +665,18 @@ class BrowserSession:
     def _switch_auth_sync(self, auth_file: str | None) -> None:
         self._auth_file = auth_file
         self._profile_dir = self._derive_profile_dir(auth_file)
-        self._templates.clear()
-        self._bootstrap_template = None
+        self._clear_templates_sync()
+        self._identity_verified_context = None
         self._close_sync()
+
+    def _clear_templates_sync(self, model: str | None = None) -> None:
+        if model is None:
+            self._templates.clear()
+        else:
+            self._templates.pop(model, None)
+        # The bootstrap request is also a template. Keeping it would silently
+        # repopulate a supposedly invalidated model on the next capture.
+        self._bootstrap_template = None
 
     def _ensure_browser_sync(self):
         if self._ctx is not None and self._hook_page is not None and not self._hook_page.is_closed():
@@ -546,8 +687,10 @@ class BrowserSession:
 
         self._close_sync()
 
-        # Chromium backend: auth.json
-        if not is_camoufox_engine():
+        # A managed account profile is the authentication source of truth for
+        # every backend.  The browser-engine adapter owns the backend-specific
+        # persistent launch details (including Camoufox main-world support).
+        if self._profile_dir or not is_camoufox_engine():
             return self._ensure_browser_chromium_sync(_t0)
 
         # Legacy mode: Camoufox + auth.json
@@ -572,7 +715,7 @@ class BrowserSession:
         return self._ctx
 
     def _ensure_browser_chromium_sync(self, _t0: float):
-        """Chromium backend: prefer per-account persistent profile, fallback to auth.json."""
+        """Prefer a backend-neutral persistent profile, then legacy auth.json."""
         import time as _t
 
         profile_dir = self._profile_dir
@@ -586,6 +729,8 @@ class BrowserSession:
             profile_path.mkdir(parents=True, exist_ok=True)
             self._ctx = sync_launch_persistent_context(
                 profile_dir,
+                stable_fingerprint_key=self._stable_fingerprint_key,
+                proxy_url=self._proxy_url,
                 **build_browser_context_options(),
             )
             self._browser = None
@@ -603,13 +748,16 @@ class BrowserSession:
             self._hook_page.goto("https://aistudio.google.com/", wait_until="domcontentloaded", timeout=15000)
             if "accounts.google.com" not in (self._hook_page.url or ""):
                 profile_label = "profile" if profile_dir else "auth.json cache"
-                log.info("[chromium-auth] %s hit", profile_label)
+                log.info("[browser-auth] %s hit", profile_label)
                 self._goto_aistudio_sync(self._hook_page)
                 self._install_hooks_sync(self._hook_page)
                 log.debug(f"[timing] page loaded (cached) in {_t.time()-_t0:.1f}s")
                 return self._ctx
         except Exception as e:
-            log.debug("[chromium-auth] initial profile check failed: %s", e)
+            log.debug(
+                "[browser-auth] initial profile check failed (%s)",
+                type(e).__name__,
+            )
 
         # Only seed a fresh profile from auth.json once. After a profile exists,
         # auth.json must not be re-injected or it can corrupt the browser state.
@@ -621,17 +769,26 @@ class BrowserSession:
                     self._ctx.add_cookies(cached)
                     self._bootstrap_google_session_sync(self._hook_page)
                     if "accounts.google.com" not in (self._hook_page.url or ""):
-                        log.info("[chromium-auth] auth.json seeded context (%d cookies)", len(cached))
+                        log.info(
+                            "[browser-auth] auth.json seeded context (%d cookies)",
+                            len(cached),
+                        )
                         self._save_cookies_sync()
                         self._goto_aistudio_sync(self._hook_page)
                         self._install_hooks_sync(self._hook_page)
                         log.debug(f"[timing] page loaded (cached) in {_t.time()-_t0:.1f}s")
                         return self._ctx
-                    log.info("[chromium-auth] auth.json appears expired")
+                    log.info("[browser-auth] auth.json appears expired")
             except Exception as e:
-                log.debug("[chromium-auth] auth.json load failed: %s", e)
+                log.debug(
+                    "[browser-auth] auth.json load failed (%s)",
+                    type(e).__name__,
+                )
         elif profile_dir:
-            log.info("[chromium-auth] existing profile present; skipped auth.json seeding to avoid cookie pollution")
+            log.info(
+                "[browser-auth] existing profile present; skipped auth.json "
+                "seeding to avoid cookie pollution"
+            )
 
         log.debug(f"[timing] browser launched in {_t.time()-_t0:.1f}s")
         self._goto_aistudio_sync(self._hook_page)
@@ -643,14 +800,14 @@ class BrowserSession:
     def _apply_auth_file_sync(self):
         """Legacy mode: load cookies from auth.json."""
         if self._auth_file and Path(self._auth_file).exists():
-            log.info(f"Loading auth from: {self._auth_file}")
+            log.info("Loading auth cache")
             data = json.loads(Path(self._auth_file).read_text())
             cookies = data.get("cookies") or []
             if cookies:
                 self._ctx.add_cookies(cookies)
                 log.info(f"Added {len(cookies)} cookies to context")
         else:
-            log.warning(f"No auth_file! self._auth_file={self._auth_file}")
+            log.warning("No auth cache configured")
 
 
     def _save_cookies_sync(
@@ -682,9 +839,9 @@ class BrowserSession:
                     pass
             auth_path.parent.mkdir(parents=True, exist_ok=True)
             auth_path.write_text(json.dumps({"cookies": current_cookies, "origins": origins}, indent=2))
-            log.info(f"Saved {len(current_cookies)} cookies to {target_auth_file}")
+            log.info("Saved %d cookies to auth cache", len(current_cookies))
         except Exception as e:
-            log.debug(f"Failed to save cookies: {e}")
+            log.debug("Failed to save cookies (%s)", type(e).__name__)
 
     def _ensure_hook_page_sync(self):
         self._ensure_browser_sync()
@@ -1089,51 +1246,340 @@ mw:((hash) => {
             raise RuntimeError(f"replay failed: {raw_text}")
         return status, raw_text.encode("utf-8")
 
-    def _verify_account_identity_sync(self, page) -> None:
-        """校验浏览器实际登录账号与期望账号是否一致，防止 cookies 交叉污染。
+    @staticmethod
+    def _extract_primary_google_account_email(payload: Any) -> str | None:
+        """Return the primary email from Google's structured account list."""
+        if isinstance(payload, dict):
+            account_lists: list[list[Any]] = []
+            for key in ("accounts", "accountList"):
+                if key not in payload or payload[key] is None:
+                    continue
+                if not isinstance(payload[key], list):
+                    return None
+                if payload[key]:
+                    account_lists.append(payload[key])
+            if not account_lists or any(
+                candidate != account_lists[0]
+                for candidate in account_lists[1:]
+            ):
+                return None
+            accounts = account_lists[0]
+        elif (
+            isinstance(payload, list)
+            and len(payload) >= 2
+            and payload[0] == "gaia.l.a.r"
+            and isinstance(payload[1], list)
+        ):
+            accounts = payload[1]
+        else:
+            return None
 
-        如果不一致，拒绝保存 cookies 并删除 profile 目录。
+        if not isinstance(accounts, list) or not accounts:
+            return None
+        account = accounts[0]
+        if isinstance(account, dict):
+            canonical_candidates: set[str] = set()
+            for key in ("email", "emailAddress", "accountName", "identifier"):
+                if key not in account or account[key] is None:
+                    continue
+                if not isinstance(account[key], str):
+                    return None
+                try:
+                    canonical_candidates.add(
+                        canonicalize_google_email(account[key])
+                    )
+                except InvalidAccountIdentity:
+                    return None
+            if len(canonical_candidates) != 1:
+                return None
+            return canonical_candidates.pop()
+        elif (
+            isinstance(account, list)
+            and len(account) > 3
+            and account[0] == "gaia.l.a"
+            and isinstance(account[3], str)
+        ):
+            try:
+                return canonicalize_google_email(account[3])
+            except InvalidAccountIdentity:
+                return None
+        return None
+
+    @classmethod
+    def _parse_primary_google_account_email(cls, raw_payload: str) -> str | None:
+        payload_text = raw_payload.lstrip()
+        if payload_text.startswith(")]}'"):
+            payload_text = payload_text[4:].lstrip()
+        payload = json.loads(payload_text)
+        return cls._extract_primary_google_account_email(payload)
+
+    @staticmethod
+    def _is_authenticated_my_account_url(value: object) -> bool:
+        if not isinstance(value, str):
+            return False
+        try:
+            parsed = urlsplit(value)
+            port = parsed.port
+        except ValueError:
+            return False
+        return (
+            parsed.scheme == "https"
+            and parsed.hostname == "myaccount.google.com"
+            and parsed.username is None
+            and parsed.password is None
+            and port is None
+        )
+
+    @staticmethod
+    def _canonical_google_email(value: str) -> str:
+        """Normalize Gmail aliases Google canonicalizes across its surfaces."""
+        try:
+            return canonicalize_google_email(value)
+        except InvalidAccountIdentity:
+            return ""
+
+    @classmethod
+    def _canonical_emails_in_html(cls, html: str) -> set[str]:
+        return {
+            cls._canonical_google_email(match.group(0))
+            for match in _EMAIL_TOKEN_RE.finditer(html or "")
+        }
+
+    @staticmethod
+    def _remaining_identity_timeout_ms(
+        deadline: float,
+        *,
+        cap_ms: int,
+    ) -> int | None:
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            return None
+        return max(1, min(cap_ms, remaining_ms))
+
+    @classmethod
+    def _read_identity_document_sync(
+        cls,
+        page,
+        *,
+        html: bool,
+        deadline: float,
+    ) -> str | None:
+        """Read a committed identity page only through timeout-aware locators.
+
+        Playwright's synchronous ``Response.text()``, ``Page.content()`` and
+        ``Page.close()`` helpers have no per-call timeout and can strand the
+        session's sole executor worker after Chromium or its proxy stalls.
         """
+
+        load_timeout = cls._remaining_identity_timeout_ms(
+            deadline,
+            cap_ms=_IDENTITY_DOCUMENT_TIMEOUT_MS,
+        )
+        if load_timeout is None:
+            return None
+        try:
+            page.wait_for_load_state(
+                "domcontentloaded",
+                timeout=load_timeout,
+            )
+        except Exception:
+            # A body can already be readable after the main-document commit even
+            # when DOMContentLoaded never arrives through a slow proxy.
+            pass
+        read_timeout = cls._remaining_identity_timeout_ms(
+            deadline,
+            cap_ms=_IDENTITY_DOCUMENT_TIMEOUT_MS,
+        )
+        if read_timeout is None:
+            return None
+        try:
+            locator = page.locator("html" if html else "body")
+            value = (
+                locator.inner_html(timeout=read_timeout)
+                if html
+                else locator.inner_text(timeout=read_timeout)
+            )
+        except Exception:
+            return None
+        return value if isinstance(value, str) else None
+
+    def _verify_account_identity_sync(self, page) -> None:
+        """Fail closed when a configured account cannot be verified structurally."""
         auth_file = self._auth_file
         if not auth_file:
             return
-        meta_path = Path(auth_file).parent / "meta.json"
-        if not meta_path.exists():
+        meta_path = self._resolve_account_meta_path(auth_file)
+        if meta_path is None:
+            # Legacy standalone auth files have no expected identity contract.
             return
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except Exception:
-            return
-        expected_email = meta.get("email") or ""
-        if not expected_email:
+            log.warning("[account-guard] expected identity metadata is unreadable")
+            raise RuntimeError("account identity could not be verified") from None
+        expected_email = str(meta.get("email") or "").strip().casefold()
+        expected_account_id = str(meta.get("id") or "")
+        identity_key = getattr(self, "_identity_key", settings.identity_key)
+        use_opaque_identity = not expected_email
+        if use_opaque_identity:
+            if (
+                not re.fullmatch(r"acc_[0-9a-f]{64}", expected_account_id)
+                or identity_key is None
+            ):
+                log.warning("[account-guard] expected identity metadata is invalid")
+                raise RuntimeError("account identity could not be verified")
+        elif self._canonical_google_email(expected_email) == "":
+            log.warning("[account-guard] expected identity metadata is invalid")
+            raise RuntimeError("account identity could not be verified")
+
+        context = page.context
+        if self._identity_verified_context is context:
             return
 
-        # 从页面获取当前登录状态
+        deadline = time.monotonic() + _IDENTITY_PROBE_TIMEOUT_SECONDS
+        probe_page = None
+        observed_email = None
         try:
-            page_html = page.content()
+            # Reuse one disposable page for every route.  Page.close is
+            # intentionally deferred to the bounded context teardown because the
+            # synchronous helper itself has no timeout.
+            probe_page = context.new_page()
         except Exception:
+            probe_page = None
+
+        for _attempt in range(2):
+            if probe_page is None:
+                break
+            try:
+                # Use a real page in the same persistent context.  The separate
+                # APIRequestContext does not reliably inherit Chromium's
+                # partitioned profile cookies.
+                navigation_timeout = self._remaining_identity_timeout_ms(
+                    deadline,
+                    cap_ms=_IDENTITY_LIST_NAVIGATION_TIMEOUT_MS,
+                )
+                if navigation_timeout is None:
+                    break
+                response = probe_page.goto(
+                    GOOGLE_ACCOUNT_LIST_URL,
+                    wait_until="commit",
+                    timeout=navigation_timeout,
+                )
+                if response is None or not response.ok:
+                    continue
+                payload = self._read_identity_document_sync(
+                    probe_page,
+                    html=False,
+                    deadline=deadline,
+                )
+                if payload is None:
+                    continue
+                observed_email = self._parse_primary_google_account_email(payload)
+                if observed_email is not None:
+                    break
+            except Exception:
+                observed_email = None
+
+        canonical_expected = self._canonical_google_email(expected_email)
+        if observed_email is not None:
+            identity_matches = False
+            if use_opaque_identity:
+                try:
+                    observed_account_id = derive_managed_account_id(
+                        observed_email,
+                        identity_key,
+                    )
+                    identity_matches = hmac.compare_digest(
+                        observed_account_id,
+                        expected_account_id,
+                    )
+                except InvalidAccountIdentity:
+                    identity_matches = False
+            else:
+                identity_matches = (
+                    self._canonical_google_email(observed_email)
+                    == canonical_expected
+                )
+            if identity_matches:
+                self._identity_verified_context = context
+                return
+        if observed_email is not None:
+            log.warning("[account-guard] structured identity mismatch; profile was preserved")
+            raise RuntimeError("account identity mismatch")
+
+        # ListAccounts can be unavailable in patched Chromium even though the
+        # browser Profile is authenticated.  My Account embeds the signed-in
+        # identity in its rendered HTML; inspect it in a disposable page using
+        # the same browser network stack and canonicalize Gmail aliases.
+        myaccount_match = False
+        for _attempt in range(2):
+            if probe_page is None:
+                break
+            try:
+                navigation_timeout = self._remaining_identity_timeout_ms(
+                    deadline,
+                    cap_ms=_IDENTITY_MYACCOUNT_NAVIGATION_TIMEOUT_MS,
+                )
+                if navigation_timeout is None:
+                    break
+                response = probe_page.goto(
+                    GOOGLE_MY_ACCOUNT_URL,
+                    wait_until="commit",
+                    timeout=navigation_timeout,
+                )
+                if response is None or not response.ok:
+                    continue
+                settle_timeout = self._remaining_identity_timeout_ms(
+                    deadline,
+                    cap_ms=2_000,
+                )
+                if settle_timeout is None:
+                    break
+                probe_page.wait_for_timeout(settle_timeout)
+                if not self._is_authenticated_my_account_url(
+                    getattr(probe_page, "url", "")
+                ):
+                    continue
+                html = self._read_identity_document_sync(
+                    probe_page,
+                    html=True,
+                    deadline=deadline,
+                )
+                if html is None:
+                    continue
+                candidates = self._canonical_emails_in_html(html)
+                if use_opaque_identity:
+                    candidate_ids = {
+                        derive_managed_account_id(candidate, identity_key)
+                        for candidate in candidates
+                    }
+                    matches = any(
+                        hmac.compare_digest(candidate_id, expected_account_id)
+                        for candidate_id in candidate_ids
+                    )
+                else:
+                    matches = canonical_expected in candidates
+                if matches:
+                    myaccount_match = True
+                    break
+            except Exception:
+                pass
+
+        if myaccount_match:
+            self._identity_verified_context = context
             return
 
-        if expected_email in page_html:
-            return  # 一致，通过校验
+        log.warning("[account-guard] structured identity probe was unavailable")
+        raise RuntimeError("account identity could not be verified") from None
 
-        # 不一致 — 防止污染
-        account_id = meta.get("id", "unknown")
-        log.warning(
-            "[account-guard] 页面未登录期望账号 %s (%s)，拒绝保存 cookies 以防交叉污染",
-            expected_email,
-            account_id,
-        )
-        # 删除被污染的 profile 目录
-        if self._profile_dir:
-            profile_path = Path(self._profile_dir)
-            if profile_path.exists():
-                log.warning("[account-guard] 删除被污染的 profile 目录: %s", profile_path)
-                shutil.rmtree(profile_path, ignore_errors=True)
-        raise RuntimeError(
-            f"页面未登录期望的账号 {expected_email} ({account_id})，"
-            f"已删除 profile 缓存，请重新导入该账号的 cookies"
-        )
+    @staticmethod
+    def _restore_hook_page_focus_sync(page) -> None:
+        """Best-effort restore after a disposable identity page took focus."""
+
+        try:
+            page.bring_to_front()
+        except Exception:
+            log.debug("[browser-focus] hook page focus restore failed")
 
     def _goto_aistudio_sync(self, page) -> None:
         import time as _t
@@ -1158,12 +1604,14 @@ mw:((hash) => {
                     if has_dms and has_textarea:
                         log.debug(f"[timing] UI ready (dms+textarea) after {_t.time()-_t0:.1f}s")
                         self._verify_account_identity_sync(page)
+                        self._restore_hook_page_focus_sync(page)
                         self._save_cookies_sync()
                         return
                     if has_dms and _ > 20:
                         page.evaluate(DIALOG_CLEANUP_JS)
                 log.debug(f"[timing] UI partially ready after {_t.time()-_t0:.1f}s (dms={has_dms}, textarea={has_textarea})")
                 self._verify_account_identity_sync(page)
+                self._restore_hook_page_focus_sync(page)
                 self._save_cookies_sync()
                 return
             except Exception as exc:
@@ -1265,6 +1713,7 @@ mw:((hash) => {
             pass
 
     def _close_sync(self) -> None:
+        self._identity_verified_context = None
         if self._ctx is not None:
             try:
                 self._ctx.close()
