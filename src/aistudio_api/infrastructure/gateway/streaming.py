@@ -8,6 +8,7 @@ import logging
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
+from aistudio_api.application.request_log import record_upstream, store_body
 from aistudio_api.config import settings
 from aistudio_api.domain.errors import RequestError, classify_error
 from aistudio_api.domain.models import parse_chunk_usage, parse_response_chunk
@@ -148,6 +149,8 @@ class StreamingGateway:
         )
         if status_code != 200:
             detail = _summarize_error_body(raw_response)
+            record_upstream(status_code, detail)
+            store_body("stream", modified_body)
             if status_code in (401, 403, 429):
                 raise classify_error(status_code, raw_response)
             if detail:

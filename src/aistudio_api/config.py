@@ -402,6 +402,14 @@ class Settings:
             default=True,
         )
     )
+    request_log_size: int = field(
+        default_factory=lambda: _load_bounded_int_env(
+            "AISTUDIO_REQUEST_LOG_SIZE",
+            default=500,
+            minimum=10,
+            maximum=20000,
+        )
+    )
 
     def __post_init__(self) -> None:
         if self.runtime_min_ready > self.runtime_target:

@@ -270,6 +270,9 @@ python3 main.py client "画一只猫" --image --save cat.png
 | `AISTUDIO_PROXY` | 空 | 浏览器代理地址 |
 | `AISTUDIO_API_KEY` | 空 | API 鉴权 key，配置后启用 Bearer / `X-API-Key` / `x-goog-api-key` / `?key=` 鉴权 |
 | `AISTUDIO_FORCE_SAFETY_OFF` | `1` | 四类安全过滤强制为 OFF（阈值 5），忽略客户端传入的更严格 `safetySettings`；设 `0` 时改为遵循客户端 |
+| `AISTUDIO_REQUEST_LOG_SIZE` | `500` | 内存请求记录条数，控制台"请求日志"页读取 |
+| `AISTUDIO_REQUEST_LOG_DIR` | 空 | 设置后把请求记录追加为 0600 的 JSONL；留空则只保留在内存 |
+| `AISTUDIO_REQUEST_LOG_BODIES` | `0` | 仅排错时开启：把被上游拒绝的 wire 请求体写入 `<DIR>/bodies`，其中含对话内容 |
 | `AISTUDIO_MANAGEMENT_KEY` | 空（管理面禁用） | 独立管理 key，32–256 个可见 ASCII 字符 |
 | `AISTUDIO_IDENTITY_KEY` | 空 | 匿名账号 ID 的 32-byte HMAC key（严格 base64）；启用管理面时必需 |
 | `AISTUDIO_IDENTITY_KEY_MARKER_PATH` | `data/identity-key.marker` | 持久卷上的非秘密 key 绑定标记；防止误轮换 |

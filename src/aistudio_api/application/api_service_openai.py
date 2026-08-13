@@ -26,6 +26,7 @@ from aistudio_api.application.api_service_common import (
     try_switch_account,
     validate_image_request_options,
 )
+from aistudio_api.application.request_log import annotate, record_error
 from aistudio_api.application.chat_service import (
     cleanup_files,
     normalize_chat_request,
@@ -72,11 +73,16 @@ async def handle_chat(req: ChatRequest, client: AIStudioClient):
             tmp_files = list(normalized["cleanup_paths"])
 
             try:
+                annotate(
+                    model=public_model,
+                    upstream_model=resolve_model_route(public_model).upstream_id,
+                    stream=bool(req.stream),
+                )
                 logger.info(
-                    "Chat: model=%s, contents=%s, capture_prompt=%s..., images=%s, stream=%s, attempt=%d",
+                    "Chat: model=%s, contents=%s, prompt_chars=%s, images=%s, stream=%s, attempt=%d",
                     model,
                     len(normalized["contents"]),
-                    normalized["capture_prompt"][:50],
+                    len(normalized["capture_prompt"]),
                     len(normalized["capture_images"]),
                     req.stream,
                     attempt + 1,
@@ -262,10 +268,11 @@ async def handle_image_edit(
         async with busy_lock:
             await ensure_active_account(attempt)
             try:
+                annotate(model=route.public_id, upstream_model=route.upstream_id, stream=False)
                 logger.info(
-                    "Image Edit: model=%s, prompt=%s..., images=%d, attempt=%d",
+                    "Image Edit: model=%s, prompt_chars=%d, images=%d, attempt=%d",
                     route.public_id,
-                    prompt[:50],
+                    len(prompt),
                     len(image_parts),
                     attempt + 1,
                 )

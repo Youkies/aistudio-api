@@ -10,9 +10,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from aistudio_api.application.enrollment_service import EnrollmentService
 from aistudio_api.application.api_service_common import require_busy_lock
@@ -41,6 +43,11 @@ from .dependencies import (
     require_console_key,
     require_management_key,
 )
+from aistudio_api.application.request_log import (
+    configure as configure_request_log,
+    record_client_error,
+)
+
 from .request_runtime import RequestRuntimeMiddleware
 from .routes_accounts import router as accounts_router
 from .routes_admin_accounts import router as admin_accounts_router
@@ -229,6 +236,7 @@ async def lifespan(app: FastAPI):
     runtime_state.runtime_target = settings.runtime_target
     runtime_state.runtime_min_ready = settings.runtime_min_ready
     runtime_state.bootstrap_phase = "starting"
+    configure_request_log(settings.request_log_size)
 
     # Explicitly clear every legacy singleton path. Inference must either lease a
     # managed runtime or fail closed; it may never fall back to a shared client.
@@ -285,6 +293,16 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="AI Studio API", lifespan=lifespan)
 install_management_validation_handler(app)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _record_and_return_http_error(request: Request, exc: StarletteHTTPException):
+    """Attach the client-visible failure to the request record, then answer."""
+
+    record_client_error(exc.status_code, exc.detail)
+    return await http_exception_handler(request, exc)
+
+
 app.add_middleware(
     RequestRuntimeMiddleware,
     pool_provider=_runtime_pool_provider,

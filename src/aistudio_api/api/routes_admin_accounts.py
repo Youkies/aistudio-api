@@ -27,6 +27,7 @@ from aistudio_api.application.account_parser import (
     parse_accounts,
 )
 from aistudio_api.application.account_usage import account_usage
+from aistudio_api.application.request_log import bodies_enabled, request_log
 from aistudio_api.application.enrollment_service import (
     EnrollmentRequest,
     EnrollmentService,
@@ -809,6 +810,32 @@ async def start_account_login(
         job_id=job.job_id,
         state=job.state.value,
     )
+
+
+@router.get("/requests")
+async def list_request_records(
+    limit: int = Query(default=100, ge=1, le=1000),
+    outcome: str | None = Query(default=None),
+    model: str | None = Query(default=None),
+    account_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return the most recent request records, newest first.
+
+    Records are metadata only unless ``AISTUDIO_REQUEST_LOG_BODIES`` is on, in
+    which case ``body_ref`` names the captured wire body on the data volume.
+    """
+
+    return {
+        "totals": request_log.totals(),
+        "capacity": request_log.capacity,
+        "bodies_enabled": bodies_enabled(),
+        "records": request_log.snapshot(
+            limit=limit,
+            outcome=outcome,
+            model=model,
+            account_id=account_id,
+        ),
+    }
 
 
 @router.post("/accounts/login-batch", response_model=BatchLoginResponse)

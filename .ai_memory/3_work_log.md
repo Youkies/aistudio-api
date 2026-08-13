@@ -614,6 +614,44 @@
 - Zeabur deployment `6a7c3b030d41a78958bb3be8` RUNNING。线上 `GET /v1beta/models` 无 key 401、错误 key 401，运行日志无 Traceback。
 - 单测 1159 passed。
 
+## [2026-08-13] 修复按账号计数并新增请求日志系统
+
+### 症状与根因
+
+- 控制台账号卡片只有"请求"在涨，"成功/错误"永远是 0。根因是 `record_rotator_event()` 是空函数（`del event`），
+  而三协议处理器的所有成功/失败路径调的都是它；真正会记账的 `RequestRuntimeBinding.record_success()`
+  在生产代码里从未被调用。429 之所以能记上，是因为它走 `try_switch_account()` → `rotate()` 那条路径。
+- 生产日志还在写用户提示词（`client.py` 的 `拦截请求: %r` 打了前 20 字符，OpenAI/Anthropic 处理器各打 50 字符）。
+
+### 改动
+
+- `record_rotator_event` 改为真实记账：用 `binding.current_key` 把 success/error/rate_limited 归属到当前承接账号，
+  仍然不碰池状态，因此上游的鉴权/瞬态重试语义不变。同时删掉 `_rotate_once` 里的计数，避免 429 被记两次。
+- 新增 `application/request_log.py`：每个请求一条结构化记录（协议、模型、流式、承接账号、尝试过的账号、
+  重试次数、客户端状态、上游状态、耗时、token 用量、错误类型与原因）。环形缓冲默认 500 条，
+  可选 `AISTUDIO_REQUEST_LOG_DIR` 落盘为 0600 JSONL。
+- 三个采集点都选在"唯一必经之路"上，避免逐处理器散落：中间件负责开/关记录与客户端状态和耗时；
+  `client.py`/`streaming.py` 把非 200 的上游状态与原因记下并可选落 wire body；
+  `runtime_state.record()` 是所有协议上报 token 用量的唯一入口；
+  一个 `StarletteHTTPException` 处理器负责记录客户端最终看到的错误。
+- 流式的客户端状态与上游状态分开存：SSE 先回 200 再在流中失败，混在一起会让每次流式失败看起来都成功。
+- 控制台新增"请求日志"页与 `GET /admin/requests`（支持 outcome/model/account 过滤、5 秒自动刷新）。
+- 请求日志只记录推理流量：`/admin`、`/health`、`/ready`、`/static` 以及 GET 模型目录都被排除，
+  否则控制台每 5 秒的轮询会把真实记录挤出缓冲区。
+- 提示词内容从三处 INFO 日志中移除，改为只记字符数。
+
+### 验证
+
+- 本地用假运行时池实测：4 个请求中第一个触发 429 轮换，账号面板显示 `acc_1` 1 请求/1 次 429、
+  `acc_2` 4 请求/4 成功；请求日志对应记录 `attempts=2`、`accounts_tried=[acc_1, acc_2]`、122ms vs 52ms。
+- 界面实测两页均无控制台报错；错误行能显示 `Unsupported search model ...` 这类真实原因。
+- 单测 1177 passed，仍只有那个与本次无关的 chat tool 旧断言失败。
+
+### 口径
+
+- 客户端 4xx（模型不存在、搜索契约冲突）不计入账号"错误"：那是我们拒绝的，不是账号失败。
+  它仍会占用一次租约，因此账号"请求"会 +1，真实原因以请求日志为准。
+
 ## [2026-08-12] 提供热池并发/RPM 与按账号额度的测量方法
 
 ### 关键机制（决定了怎么测才有效）

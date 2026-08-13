@@ -7,6 +7,15 @@ function app() {
     runtimeTarget: 0, runtimeReady: 0, enrollmentConcurrency: 1,
     accountsLoading: false, loggingIn: '', batchBusy: false, authRequired: false,
     accountsPoll: null,
+    requests: [], reqTotals: {}, reqCapacity: 0, reqBodies: false,
+    reqLoading: false, reqAuto: true, reqPoll: null,
+    reqFilter: { text: '', outcome: 'all' },
+    reqFilters: [
+      { id: 'all', label: '全部' },
+      { id: 'success', label: '成功' },
+      { id: 'error', label: '错误' },
+      { id: 'rate_limited', label: '429' },
+    ],
     accountFilter: { text: '', status: 'all' },
     accountFilters: [
       { id: 'all', label: '全部' },
@@ -112,8 +121,10 @@ function app() {
     go(v) {
       this.view = v; this.sidebarOpen = false;
       if (v !== 'accounts' && this.accountsPoll) { clearInterval(this.accountsPoll); this.accountsPoll = null }
+      if (v !== 'requests' && this.reqPoll) { clearInterval(this.reqPoll); this.reqPoll = null }
       if (v === 'dashboard') { this.loadStats(); this.loadReadiness(); this.loadAccounts() }
       if (v === 'accounts') this.loadAccounts();
+      if (v === 'requests') this.loadRequests();
     },
     newChat() { this.msgs = []; this.saveToCache(); this.showToast('已创建新对话') },
     showToast(m) { this.toast.msg = m; this.toast.show = true; if (this.toast.t) clearTimeout(this.toast.t); this.toast.t = setTimeout(() => this.toast.show = false, 3000) },
@@ -258,7 +269,7 @@ function app() {
       return total ? `${Math.round((this.totalSuccess / total) * 100)}%` : '—';
     },
 
-    shortId(id) { return id ? `${id.slice(0, 12)}…${id.slice(-6)}` : '' },
+    shortId(id) { return !id ? '' : (id.length <= 20 ? id : `${id.slice(0, 12)}…${id.slice(-6)}`) },
     lifecycleLabel(v) { return { active: '已激活', candidate: '候选', unprovisioned: '未登录' }[v] || v },
     lifecycleBadge(v) { return v === 'active' ? 'badge-green' : v === 'candidate' ? 'badge-amber' : 'badge-gray' },
     runtimeLabel(v) {
@@ -397,6 +408,44 @@ function app() {
         already_active: '已有 Profile，跳过', unavailable: '登录服务不可用', invalid: '凭据不合法',
         failed: '提交失败',
       })[s] || s;
+    },
+    async loadRequests() {
+      this.reqLoading = true;
+      try {
+        const d = await this.adminJson('/admin/requests?limit=300');
+        this.requests = d.records || [];
+        this.reqTotals = d.totals || {};
+        this.reqCapacity = d.capacity || 0;
+        this.reqBodies = !!d.bodies_enabled;
+        this.syncRequestsPoll();
+      } catch (e) { if (!this.authRequired) this.showToast(e.message) }
+      finally { this.reqLoading = false }
+    },
+    get filteredRequests() {
+      const q = this.reqFilter.text.trim().toLowerCase();
+      return this.requests.filter(r => {
+        if (this.reqFilter.outcome !== 'all' && r.outcome !== this.reqFilter.outcome) return false;
+        if (!q) return true;
+        return [r.model, r.account_id, r.error_message, r.error_type, r.path]
+          .some(v => (v || '').toLowerCase().includes(q));
+      });
+    },
+    outcomeLabel(v) { return { success: '成功', error: '错误', rate_limited: '429' }[v] || '进行中' },
+    outcomeBadge(v) {
+      if (v === 'success') return 'badge-green';
+      if (v === 'error') return 'badge-red';
+      if (v === 'rate_limited') return 'badge-amber';
+      return 'badge-gray';
+    },
+    fmtTime(s) { if (!s) return '—'; try { return new Date(s).toLocaleTimeString() } catch (e) { return s } },
+    syncRequestsPoll() {
+      const wanted = this.view === 'requests' && this.reqAuto;
+      if (wanted && !this.reqPoll) {
+        this.reqPoll = setInterval(() => this.loadRequests(), 5000);
+      } else if (!wanted && this.reqPoll) {
+        clearInterval(this.reqPoll);
+        this.reqPoll = null;
+      }
     },
     syncAccountsPoll() {
       // Enrollment runs in the background, so the card list has to keep itself

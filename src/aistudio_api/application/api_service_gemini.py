@@ -24,6 +24,7 @@ from aistudio_api.application.chat_service import (
     normalize_gemini_request,
     validate_gemini_search_contract,
 )
+from aistudio_api.application.request_log import annotate, record_error
 from aistudio_api.domain.errors import AistudioError, AuthError, RequestError, UsageLimitExceeded
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.gateway.model_defaults import resolve_model_defaults
@@ -59,6 +60,11 @@ async def handle_gemini_generate_content(
             normalized = None
             try:
                 normalized = normalize_gemini_request(req, model_path)
+                annotate(
+                    model=normalized["public_model"],
+                    upstream_model=resolve_model_route(normalized["public_model"]).upstream_id,
+                    stream=stream,
+                )
                 logger.info(
                     "Gemini: model=%s, contents=%s, stream=%s, attempt=%d",
                     normalized["model"],
@@ -270,6 +276,7 @@ def _build_gemini_streaming_response(*, client: AIStudioClient, normalized: dict
                 yield "data: [DONE]\n\n"
             except Exception as exc:
                 logger.error("Gemini stream error: %s", exc, exc_info=True)
+                record_error(exc, upstream_status=getattr(exc, "status", None))
                 if not isinstance(exc, UsageLimitExceeded):
                     record_rotator_event("error")
                 runtime_state.record(normalized["public_model"], "errors")

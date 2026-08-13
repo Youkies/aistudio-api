@@ -32,6 +32,10 @@
           <path d="M23 21v-2a4 4 0 00-3-3.87" />
           <path d="M16 3.13a4 4 0 010 7.75" />
         </svg> 账号管理 </button>
+      <button class="nav-item" :class="{active:view==='requests'}" @click="go('requests')">
+        <svg viewBox="0 0 24 24">
+          <path d="M4 6h16M4 12h16M4 18h10" />
+        </svg> 请求日志 </button>
     </div>
     <div class="sidebar-footer">
       <div class="dot"></div><span>系统在线</span>
@@ -517,6 +521,107 @@
           </div>
           <div class="empty" x-show="!filteredAccounts.length" x-cloak>
             <span x-text="accounts.length?'没有符合筛选条件的账号':'账号池为空，点击右上角批量添加账号'"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Request log -->
+    <div class="page-wrap" :class="{active:view==='requests'}">
+      <div class="scroll-area">
+        <div class="page-pad page-pad-wide">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">请求日志</h1>
+              <p class="page-sub">每个请求一条记录：模型、承接账号、重试次数、上游状态与耗时。默认只记录元数据，不含对话内容。</p>
+            </div>
+            <div class="page-actions">
+              <label class="check-row"><input type="checkbox" x-model="reqAuto"><span>自动刷新</span></label>
+              <button class="btn" :disabled="reqLoading" @click="loadRequests()"
+                x-text="reqLoading?'刷新中...':'刷新'"></button>
+            </div>
+          </div>
+
+          <div class="stat-grid stat-grid-compact">
+            <div class="stat-card">
+              <div class="slabel">记录数</div>
+              <div class="sval" x-text="`${reqTotals.records||0} / ${reqCapacity||0}`"></div>
+            </div>
+            <div class="stat-card">
+              <div class="slabel">成功</div>
+              <div class="sval sval-green" x-text="reqTotals.success||0"></div>
+            </div>
+            <div class="stat-card">
+              <div class="slabel">错误</div>
+              <div class="sval sval-amber" x-text="reqTotals.error||0"></div>
+            </div>
+            <div class="stat-card">
+              <div class="slabel">429</div>
+              <div class="sval" x-text="reqTotals.rate_limited||0"></div>
+            </div>
+            <div class="stat-card">
+              <div class="slabel">进行中</div>
+              <div class="sval" x-text="reqTotals.pending||0"></div>
+            </div>
+            <div class="stat-card">
+              <div class="slabel">请求体留存</div>
+              <div class="sval" x-text="reqBodies?'已开启':'关闭'"></div>
+              <div class="ssub">仅排错时开启</div>
+            </div>
+          </div>
+
+          <div class="acc-toolbar">
+            <input class="acc-search" x-model="reqFilter.text" placeholder="搜索模型、账号 ID、错误内容">
+            <div class="chip-row">
+              <template x-for="f in reqFilters" :key="f.id">
+                <button class="chip" :class="{active:reqFilter.outcome===f.id}"
+                  @click="reqFilter.outcome=f.id"><span x-text="f.label"></span></button>
+              </template>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>协议</th>
+                  <th>模型</th>
+                  <th>流式</th>
+                  <th>结果</th>
+                  <th>状态</th>
+                  <th>上游</th>
+                  <th>耗时</th>
+                  <th>重试</th>
+                  <th>账号</th>
+                  <th>错误</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template x-for="r in filteredRequests" :key="r.request_id">
+                  <tr>
+                    <td x-text="fmtTime(r.started_at)"></td>
+                    <td x-text="r.protocol"></td>
+                    <td x-text="r.model||'—'"></td>
+                    <td x-text="r.stream?'是':'否'"></td>
+                    <td><span class="badge" :class="outcomeBadge(r.outcome)"
+                        x-text="outcomeLabel(r.outcome)"></span></td>
+                    <td x-text="r.status??'—'"></td>
+                    <td :class="{'mval-red':r.upstream_status&&r.upstream_status>=400}"
+                      x-text="r.upstream_status??'—'"></td>
+                    <td x-text="r.duration_ms!=null?`${r.duration_ms} ms`:'—'"></td>
+                    <td x-text="r.attempts||0"></td>
+                    <td class="mono-sub" x-text="r.account_id?shortId(r.account_id):'—'"
+                      @click="copy(r.account_id)"></td>
+                    <td class="req-err" :title="r.error_message||''"
+                      x-text="r.error_message||(r.error_type||'')"></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+          <div class="empty" x-show="!filteredRequests.length" x-cloak>
+            <span x-text="requests.length?'没有符合筛选条件的记录':'还没有请求记录'"></span>
           </div>
         </div>
       </div>

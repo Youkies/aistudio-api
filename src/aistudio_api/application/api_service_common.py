@@ -23,6 +23,8 @@ from aistudio_api.api.response_models import (
     StatsTotalsResponse,
 )
 from aistudio_api.api.state import runtime_state
+from aistudio_api.application.account_usage import account_usage
+from aistudio_api.application.request_log import record_request_outcome
 from aistudio_api.application.runtime_pool import RuntimePoolError
 from aistudio_api.infrastructure.gateway.image_capabilities import (
     get_image_capabilities,
@@ -178,14 +180,29 @@ async def ensure_active_account(attempt: int) -> None:
 
 
 def record_rotator_event(event: str) -> None:
-    """Compatibility hook for the original handlers.
+    """Attribute one request outcome to the account that served it.
 
-    RuntimePool state transitions happen in ``try_switch_account``.  Keeping
-    this synchronous and side-effect free preserves the original protocol
-    handlers without adding new auth/transient retry semantics.
+    Scheduling still happens exclusively in ``try_switch_account``: this stays
+    synchronous and never touches pool state, so the upstream auth/transient
+    retry semantics are unchanged.  It is the only place that sees every
+    outcome of every protocol, which is why the console counters are updated
+    from here instead of from the lease lifecycle.
     """
 
-    del event
+    if event not in ("success", "error", "rate_limited"):
+        return
+    try:
+        key = get_current_request_binding().current_key
+    except (RequestRuntimeError, LookupError):
+        return
+    if key is None:
+        return
+    try:
+        getattr(account_usage, f"record_{event}")(key[0])
+    except Exception:
+        # Observation must never break a request path.
+        pass
+    record_request_outcome(event, account_id=key[0])
 
 
 def image_response(output: Any) -> ImageGenerationResponse:

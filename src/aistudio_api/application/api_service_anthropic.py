@@ -29,6 +29,7 @@ from aistudio_api.application.api_service_common import (
     require_busy_lock,
     try_switch_account,
 )
+from aistudio_api.application.request_log import annotate, record_error
 from aistudio_api.application.chat_service import cleanup_files, normalize_anthropic_request
 from aistudio_api.domain.errors import AistudioError, AuthError, RequestError, UsageLimitExceeded
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
@@ -189,11 +190,12 @@ async def handle_anthropic_messages(req: AnthropicMessageRequest, client: AIStud
             async with busy_lock:
                 await ensure_active_account(attempt)
                 try:
+                    annotate(model=public_model, stream=bool(req.stream))
                     logger.info(
-                        "Anthropic messages: model=%s, contents=%s, capture_prompt=%s..., stream=%s, attempt=%d",
+                        "Anthropic messages: model=%s, contents=%s, prompt_chars=%s, stream=%s, attempt=%d",
                         model,
                         len(normalized["contents"]),
-                        normalized["capture_prompt"][:50],
+                        len(normalized["capture_prompt"]),
                         req.stream,
                         attempt + 1,
                     )

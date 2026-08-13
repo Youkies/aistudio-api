@@ -15,12 +15,19 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextvars import ContextVar, Token
 from enum import Enum
 from typing import Any, Generic, TypeAlias, TypeVar, cast
 
 from aistudio_api.application.account_usage import account_usage
+from aistudio_api.application.request_log import (
+    finish_request,
+    record_attempt,
+    reset_request,
+    start_request,
+)
 from aistudio_api.application.runtime_pool import (
     RuntimeKey,
     RuntimeLease,
@@ -84,6 +91,11 @@ def _record_usage(event: str, key: RuntimeKey | None) -> None:
         recorder(key[0])
     except Exception:
         pass
+    if event == "request":
+        try:
+            record_attempt(key[0])
+        except Exception:
+            pass
 
 
 def _as_pool_provider(
@@ -259,12 +271,9 @@ class RequestRuntimeBinding(Generic[ClientT]):
             # concurrently shutting down or rejects the transition, this
             # request must never reacquire the runtime it just rejected.
             self._exclude_keys.add(key)
-            _record_usage(
-                "rate_limited"
-                if reason is RuntimeRotationReason.RATE_LIMITED
-                else "error",
-                key,
-            )
+            # Outcome counters are recorded by the protocol handlers, which see
+            # every success and failure. Recording here too would double count
+            # the rate-limited rotations, which are the only ones they trigger.
             try:
                 if reason is RuntimeRotationReason.AUTH:
                     await pool.mark_failed(*key)
@@ -463,13 +472,34 @@ class RequestRuntimeMiddleware(Generic[ClientT]):
         token: Token[RequestRuntimeBinding[Any] | None] = (
             _current_request_binding.set(binding)
         )
+        record_token = start_request(
+            method=str(scope.get("method") or ""),
+            path=str(scope.get("path") or ""),
+        )
+        started = time.monotonic()
+        status_holder: dict[str, int] = {}
+
+        async def send_wrapper(message: ASGIMessage) -> None:
+            if message.get("type") == "http.response.start":
+                status = message.get("status")
+                if isinstance(status, int):
+                    status_holder["status"] = status
+            await send(message)
+
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, send_wrapper)
         finally:
             try:
                 await binding.release()
             finally:
                 _current_request_binding.reset(token)
+                try:
+                    finish_request(
+                        status=status_holder.get("status"),
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
+                finally:
+                    reset_request(record_token)
 
 
 __all__ = [

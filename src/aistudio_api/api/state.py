@@ -7,6 +7,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+from aistudio_api.application.request_log import annotate
+
 
 @dataclass
 class RuntimeState:
@@ -64,6 +66,10 @@ class RuntimeState:
             stats["prompt_tokens"] += pt if isinstance(pt, int) else 0
             stats["completion_tokens"] += ct if isinstance(ct, int) else 0
             stats["total_tokens"] += tt if isinstance(tt, int) else 0
+        # Every protocol funnels its per-model stats through here, so this is
+        # also the one place that always sees the token usage of a request.
+        if usage:
+            annotate(usage=usage)
 
 
 runtime_state = RuntimeState()

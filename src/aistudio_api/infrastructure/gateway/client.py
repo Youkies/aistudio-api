@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 
+from aistudio_api.application.request_log import record_upstream, store_body
 from aistudio_api.config import DEFAULT_BROWSER_PORT, DEFAULT_IMAGE_MODEL, DEFAULT_TEXT_MODEL, settings
 from aistudio_api.domain.errors import RequestError, classify_error
 from aistudio_api.domain.models import ModelOutput, parse_image_output, parse_text_output
@@ -302,7 +303,8 @@ class AIStudioClient:
             tools,
             is_image_model=model_defaults.is_image_model,
         )
-        logger.info("拦截请求: %r", f"{capture_prompt[:20]}...")
+        # Never log prompt text: these lines end up in the platform log stream.
+        logger.info("拦截请求: model=%s, prompt_chars=%d", route.public_id, len(capture_prompt))
         captured = await self.capture_request(
             capture_prompt,
             model=route.upstream_id,
@@ -337,6 +339,8 @@ class AIStudioClient:
             raw_response=raw_text,
         )
         if status != 200:
+            record_upstream(status, raw_text[:200])
+            store_body("generate_content", modified_body)
             raise classify_error(status, raw_text)
         output = parse_text_output(raw_text)
         output.model = route.public_id
@@ -423,6 +427,8 @@ class AIStudioClient:
             raw_response=raw_text,
         )
         if status != 200:
+            record_upstream(status, raw_text[:200])
+            store_body("generate_image", modified_body)
             raise classify_error(status, raw_text)
         output = parse_image_output(raw_text)
         output.model = route.public_id
