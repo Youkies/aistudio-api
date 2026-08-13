@@ -78,7 +78,9 @@ docker run -d \
 
 镜像仅暴露 `8080`，健康检查使用公开的 `/health`。账号、Profile、generation registry 和加密代理 vault 都必须位于持久卷 `/app/data`。容器以 UID/GID `10001` 运行应用；入口只在启动阶段用 root 修复卷权限。
 
-当 `AISTUDIO_RUNTIME_TARGET` 大于 1 时，需要配置允许相应并发会话数的 `CLOAKBROWSER_LICENSE_KEY`。初次批量入池建议保持 target 为 1、登录并发为 1；账号准备完毕后再把 serving target 提升到 10。10 个常驻 serving runtime 至少占用 10 个浏览器会话；若 enrollment 同时运行，建议许可覆盖 11 个会话。技术上能启动额外进程不等于获得相应许可，请以 CloakBrowser 当前授权为准。
+每个 serving runtime 是一个常驻的 CloakBrowser 持久上下文，实测约占 0.5GB 内存，并且需要一个已激活账号，因此 `AISTUDIO_RUNTIME_TARGET` 受节点内存与账号库存双重限制。初次批量入池建议保持 target 为 1、登录并发为 1，账号准备完毕后再逐档提升。
+
+若配置了 `CLOAKBROWSER_LICENSE_KEY`，会改用 Pro 二进制，届时并发会话数受该许可的席位限制：N 个常驻 runtime 至少占用 N 个席位，enrollment 同时运行还要再加上 `AISTUDIO_ENROLLMENT_CONCURRENCY`，超出席位时浏览器会以许可错误拒绝启动。未配置该 key 时使用免费版二进制，不做席位强制。技术上能启动额外进程不等于获得相应许可，请以 CloakBrowser 当前授权为准。
 
 挂载 `/app/data` 的生产服务必须保持单副本。Profile/runtime/job 的生命周期所有权是进程级的，不支持两个实例同时挂载同一账号卷；Zeabur 上应保留卷触发的 Recreate 更新方式，不要复制服务做水平扩容。
 
@@ -280,8 +282,8 @@ python3 main.py client "画一只猫" --image --save cat.png
 | `AISTUDIO_PROXY_VAULT_PATH` | `data/proxy-vault.json` | 加密代理 vault 路径 |
 | `AISTUDIO_PROFILE_BUNDLE_KEY` | 空（bundle 导入禁用） | 本地 builder/远端 importer 共享的独立 32-byte AES key（严格 base64） |
 | `AISTUDIO_PROFILE_BUNDLE_MAX_BYTES` | `536870912` | 加密 Profile bundle 的最大上传字节数 |
-| `AISTUDIO_RUNTIME_TARGET` | `1` | serving runtime 数，范围 1–10 |
-| `AISTUDIO_RUNTIME_MIN_READY` | `1` | `/ready` 成功所需最少 runtime 数 |
+| `AISTUDIO_RUNTIME_TARGET` | `1` | serving runtime 数，范围 1–32；每个约占 0.5GB 节点内存，且需要同样数量的已激活账号 |
+| `AISTUDIO_RUNTIME_MIN_READY` | `1` | `/ready` 成功所需最少 runtime 数；小于 target 时服务会在池填满前就先可用 |
 | `AISTUDIO_RUNTIME_ACQUIRE_TIMEOUT` | `0` | 等待空闲 runtime 的秒数；默认立即返回原版 429 busy 响应 |
 | `AISTUDIO_RUNTIME_SHUTDOWN_TIMEOUT` | `30` | drain/shutdown 超时 |
 | `AISTUDIO_ENROLLMENT_CONCURRENCY` | `1` | Profile 登录并发，范围 1–5；与推理并发分开 |

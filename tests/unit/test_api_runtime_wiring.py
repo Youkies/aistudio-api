@@ -15,6 +15,7 @@ from aistudio_api.application.runtime_pool import RuntimePool, RuntimeSlot
 from aistudio_api.infrastructure.account.account_store import AccountStore
 from aistudio_api.infrastructure.account.profile_bundle import ProfileRuntimeDescriptor
 from aistudio_api.config import (
+    MAX_RUNTIME_TARGET,
     Settings,
     _load_identity_key,
     _load_management_key,
@@ -609,10 +610,23 @@ def test_runtime_configuration_is_strict_and_vault_key_is_hidden(monkeypatch):
     monkeypatch.delenv("AISTUDIO_PROFILE_BUNDLE_KEY")
 
     monkeypatch.setenv("AISTUDIO_RUNTIME_TARGET", "0")
-    with pytest.raises(ValueError, match="between 1 and 10"):
+    with pytest.raises(ValueError, match=f"between 1 and {MAX_RUNTIME_TARGET}"):
         Settings()
 
 
 def test_runtime_min_ready_cannot_exceed_target():
     with pytest.raises(ValueError, match="must not exceed"):
         Settings(runtime_target=1, runtime_min_ready=2)
+
+
+def test_runtime_target_accepts_the_whole_supported_range(monkeypatch):
+    """Raising the pool beyond ten must not need another code change."""
+
+    for target in ("1", "20", str(MAX_RUNTIME_TARGET)):
+        monkeypatch.setenv("AISTUDIO_RUNTIME_TARGET", target)
+        monkeypatch.setenv("AISTUDIO_RUNTIME_MIN_READY", "1")
+        assert Settings().runtime_target == int(target)
+
+    monkeypatch.setenv("AISTUDIO_RUNTIME_TARGET", str(MAX_RUNTIME_TARGET + 1))
+    with pytest.raises(ValueError, match=f"between 1 and {MAX_RUNTIME_TARGET}"):
+        Settings()

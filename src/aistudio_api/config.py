@@ -26,6 +26,11 @@ PLAYGROUND_BOOTSTRAP_MODEL = (
     or DEFAULT_PLAYGROUND_BOOTSTRAP_MODEL
 )
 DEFAULT_BROWSER_PORT = 9222
+# Serving runtimes are full persistent browsers: budget roughly 0.5 GB of node
+# memory each, plus a browser session seat if a CloakBrowser Pro license is
+# configured. This ceiling only keeps a typo from exhausting the node; the real
+# limit is the host's memory and the number of activated accounts.
+MAX_RUNTIME_TARGET = 32
 DEFAULT_PROXY_VAULT_PATH = str(
     Path(__file__).resolve().parents[2] / "data" / "proxy-vault.json"
 )
@@ -327,7 +332,7 @@ class Settings:
             "AISTUDIO_RUNTIME_TARGET",
             default=1,
             minimum=1,
-            maximum=10,
+            maximum=MAX_RUNTIME_TARGET,
         )
     )
     runtime_acquire_timeout: float = field(
@@ -341,7 +346,7 @@ class Settings:
             "AISTUDIO_RUNTIME_MIN_READY",
             default=1,
             minimum=1,
-            maximum=10,
+            maximum=MAX_RUNTIME_TARGET,
         )
     )
     runtime_shutdown_timeout: float = field(
